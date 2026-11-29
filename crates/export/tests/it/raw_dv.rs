@@ -61,7 +61,8 @@ fn raw_dv_uses_the_builtin_route_without_a_platform_factory() {
             let report = filmcraft_export::export(&project, id, &options, &sources, &Progress::default()).unwrap();
             assert_eq!(report.frames, 6);
             assert_eq!(std::fs::metadata(&dest).unwrap().len(), (system.frame_bytes() * 6) as u64);
-            let source = open_reader(&name, Arc::new(FileReader::open(&dest).unwrap()), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers()).unwrap();
+            let source =
+                open_reader(&name, Arc::new(FileReader::open(&dest).unwrap()), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers()).unwrap();
             assert_eq!(source.info().duration, duration);
             assert_eq!(source.info().audio_streams[0].sample_rate, dv::EXPORT_AUDIO_RATE);
             let frame = source.video_frame(FrameRequest::full(rate.tick_of(5))).unwrap();

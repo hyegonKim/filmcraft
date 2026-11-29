@@ -549,10 +549,7 @@ impl ExportSettings {
             h &= !1;
         }
         let rate = if self.format == Format::DvRaw {
-            let system = self
-                .frame_rate
-                .and_then(filmcraft_codecs::dv::Dv25::from_rate)
-                .unwrap_or_else(|| filmcraft_codecs::dv::Dv25::default_for(seq_rate));
+            let system = self.frame_rate.and_then(filmcraft_codecs::dv::Dv25::from_rate).unwrap_or_else(|| filmcraft_codecs::dv::Dv25::default_for(seq_rate));
             (w, h) = (filmcraft_codecs::dv::WIDTH, system.height());
             system.rate()
         } else {
