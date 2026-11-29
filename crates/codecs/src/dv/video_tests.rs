@@ -36,7 +36,7 @@ fn software_reader_seeks_and_preserves_pcm() {
             panic!("expected a YUV picture");
         };
         assert!(black[0].iter().all(|&p| p == 16));
-        for (pixel, rgba) in planes[0].iter().zip(pixels.chunks_exact(4)).step_by(53) {
+        for (pixel, rgba) in planes[0].iter().zip(pixels.as_chunks::<4>().0).step_by(53) {
             let target = 16 + ((66 * i32::from(rgba[0]) + 129 * i32::from(rgba[1]) + 25 * i32::from(rgba[2]) + 128) >> 8);
             assert!((i32::from(*pixel) - target).abs() <= 15, "decoded luma {pixel}, original {target}");
         }

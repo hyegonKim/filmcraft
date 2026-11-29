@@ -78,7 +78,7 @@ impl Dv25 {
     /// The locked 48 kHz cadence, five frames per NTSC cycle.
     pub const fn export_samples(self, index: usize) -> usize {
         match self {
-            Self::Ntsc if index % 5 == 0 => 1600,
+            Self::Ntsc if index.is_multiple_of(5) => 1600,
             Self::Ntsc => 1602,
             Self::Pal => 1920,
         }
@@ -129,8 +129,8 @@ pub fn sniff(bytes: &[u8]) -> bool {
     block_id(bytes, 0, 0, 0, 0) && block_id(bytes, 0, 1, 1, 0) && block_id(bytes, 0, 2, 1, 1) && block_id(bytes, 0, 3, 2, 0)
 }
 
-fn vaux(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
-    bytes.get(3 * BLOCK..6 * BLOCK).into_iter().flat_map(|b| b.chunks_exact(BLOCK)).flat_map(|b| b[3..78].chunks_exact(5))
+fn vaux(bytes: &[u8]) -> impl Iterator<Item = &[u8; 5]> {
+    bytes.get(3 * BLOCK..6 * BLOCK).into_iter().flat_map(|b| b.as_chunks::<BLOCK>().0).flat_map(|b| b[3..78].as_chunks::<5>().0)
 }
 
 fn profile(bytes: &[u8]) -> Result<Dv25> {
@@ -315,7 +315,7 @@ impl File {
         let frame_bytes = system.frame_bytes() as u64;
         let len = reader.len();
         let frames = usize::try_from(len / frame_bytes).map_err(|_| invalid("frame count overflows"))?;
-        if !(1..=MAX_FRAMES).contains(&frames) || len % frame_bytes != 0 {
+        if !(1..=MAX_FRAMES).contains(&frames) || !len.is_multiple_of(frame_bytes) {
             return Err(invalid("file is truncated or exceeds the frame limit"));
         }
         let mut frame = vec![0; system.frame_bytes()];
@@ -496,7 +496,7 @@ pub(crate) fn put_timecode(frame: &mut [u8], system: Dv25, index: usize) -> Resu
             }
             let start = sequence * SEQUENCE + slot * BLOCK + 3;
             let block = frame.get_mut(start..start + 48).ok_or_else(|| invalid("incomplete subcode block"))?;
-            for group in block.chunks_exact_mut(8) {
+            for group in block.as_chunks_mut::<8>().0 {
                 let pack = &mut group[3..];
                 if matches!(pack[0], 0x13 | 0xff) {
                     pack.copy_from_slice(&timestamp);

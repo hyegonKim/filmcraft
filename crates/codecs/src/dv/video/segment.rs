@@ -113,7 +113,7 @@ pub(super) fn decode(frame: &[u8], offsets: [usize; MACROBLOCKS_PER_SEGMENT]) ->
     for (block, cell) in blocks.iter_mut().zip(&mut cells) {
         block.feed(frame, cell)?;
     }
-    for (group, tails) in blocks.chunks_exact_mut(BLOCKS_PER_MACROBLOCK).zip(cells.chunks_exact_mut(BLOCKS_PER_MACROBLOCK)) {
+    for (group, tails) in blocks.as_chunks_mut::<BLOCKS_PER_MACROBLOCK>().0.iter_mut().zip(cells.as_chunks_mut::<BLOCKS_PER_MACROBLOCK>().0) {
         decode_tails(frame, group, tails)?;
     }
     decode_tails(frame, &mut blocks, &mut cells)?;
@@ -254,7 +254,7 @@ pub(super) fn encode(frame: &mut [u8], offsets: [usize; MACROBLOCKS_PER_SEGMENT]
         frame[header..header + 2].copy_from_slice(&[hi, lo | 15]);
         packet.copy_to(frame, cell);
     }
-    for (group, tails) in packets.chunks_exact_mut(BLOCKS_PER_MACROBLOCK).zip(cells.chunks_exact_mut(BLOCKS_PER_MACROBLOCK)) {
+    for (group, tails) in packets.as_chunks_mut::<BLOCKS_PER_MACROBLOCK>().0.iter_mut().zip(cells.as_chunks_mut::<BLOCKS_PER_MACROBLOCK>().0) {
         encode_tails(frame, group, tails);
     }
     encode_tails(frame, &mut packets, &mut cells);

@@ -36,7 +36,7 @@ impl Macroblock {
         if system == Dv25::Pal {
             let x = position / 3;
             let y = position % 3;
-            let y = if x % 2 == 0 { y } else { 2 - y };
+            let y = if x.is_multiple_of(2) { y } else { 2 - y };
             return Self { x: (col * 9 + x) * 16, y: (row * 3 + y) * 16, wide: false, folded: false };
         }
         if col == 4 && position >= 24 {
@@ -47,13 +47,13 @@ impl Macroblock {
         let base = [0, 4, 9, 13, 18][col];
         let (x, y) = if col % 2 == 0 {
             let (x, y) = (position / 6, position % 6);
-            (base + x, if x % 2 == 0 { y } else { 5 - y })
+            (base + x, if x.is_multiple_of(2) { y } else { 5 - y })
         } else if position < 3 {
             (base, 3 + position)
         } else {
             let i = position - 3;
             let (x, y) = (i / 6, i % 6);
-            (base + 1 + x, if x % 2 == 0 { 5 - y } else { y })
+            (base + 1 + x, if x.is_multiple_of(2) { 5 - y } else { y })
         };
         Self { x: x * 32, y: (row * 6 + y) * 8, wide: true, folded: false }
     }
@@ -112,7 +112,7 @@ impl Planes {
         let [luma, blue, red] = &mut image.planes;
         let (sx, sy) = factors(system);
         let c_width = image.strides[1];
-        for (i, p) in rgba.chunks_exact(4).enumerate() {
+        for (i, p) in rgba.as_chunks::<4>().0.iter().enumerate() {
             let [r, g, b] = std::array::from_fn(|c| i32::from(p[c]));
             luma[i] = (16 + ((66 * r + 129 * g + 25 * b + 128) >> 8)).clamp(16, 235) as u8;
         }
