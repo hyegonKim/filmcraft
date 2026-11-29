@@ -213,7 +213,7 @@ impl FilterRecordLayout {
     fn for_os(os: GuestOs) -> Self {
         match os {
             GuestOs::Windows => Self::WIN64,
-            GuestOs::MacOs => Self::MAC64,
+            GuestOs::MacOs | GuestOs::Linux | GuestOs::Android => Self::MAC64,
         }
     }
 }

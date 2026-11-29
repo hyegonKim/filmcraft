@@ -92,7 +92,7 @@ impl X64Cpu {
                 rsp -= 8;
                 mem.write_u64(rsp, RETURN_SENTINEL)?;
             }
-            GuestOs::MacOs => {
+            GuestOs::MacOs | GuestOs::Linux | GuestOs::Android => {
                 // SysV AMD64: RDI(7), RSI(6), RDX(2), RCX(1), R8(8), R9(9)
                 let reg_map = [7usize, 6, 2, 1, 8, 9];
                 for (i, &reg_idx) in reg_map.iter().enumerate() {
@@ -110,7 +110,7 @@ impl X64Cpu {
                 mem.write_u64(rsp, RETURN_SENTINEL)?;
             }
         }
-        // Initialize Win64 TEB (`gs:[0x30]` self-pointer, `gs:[0x08]` StackBase, `gs:[0x10]` StackLimit, `gs:[0x58]` TLS array)
+        // Initialize Win64 TEB (`gs:[0x30]` self-pointer, `gs:[0x58]` TLS array) or SysV TLS TCB (`fs:[0x00]` self, `fs:[0x28]` canary)
         if os == GuestOs::Windows && mem.read_u64(TEB_BASE + 0x30).unwrap_or(0) == 0 {
             let tls_arr = mem.heap_alloc(64 * 8, true)?;
             let tls_slot0 = mem.heap_alloc(4096, true)?;
@@ -124,6 +124,9 @@ impl X64Cpu {
             mem.write_u32(TEB_BASE + 0x40, 1000)?;
             mem.write_u32(TEB_BASE + 0x48, 1001)?;
             mem.write_u64(TEB_BASE + 0x58, tls_arr)?;
+        } else if os != GuestOs::Windows && mem.read_u64(TEB_BASE).unwrap_or(0) == 0 {
+            mem.write_u64(TEB_BASE, TEB_BASE)?;
+            mem.write_u64(TEB_BASE + 0x28, 0x5A5A_5A5A_C3C3_C3C3)?;
         }
         cpu.gpr[4] = rsp;
         Ok(cpu)
@@ -176,7 +179,7 @@ impl X64Cpu {
                 ];
                 (args, fargs)
             }
-            GuestOs::MacOs => {
+            GuestOs::MacOs | GuestOs::Linux | GuestOs::Android => {
                 let args = [
                     self.gpr[7],
                     self.gpr[6],
@@ -399,8 +402,8 @@ impl X64Cpu {
                 0x66 => pfx.op66 = true,
                 0xF3 => pfx.rep_f3 = true,
                 0xF2 => pfx.rep_f2 = true,
-                0x65 => pfx.seg_gs = true,
-                0xF0 | 0x2E | 0x3E | 0x26 | 0x36 | 0x64 | 0x67 => {}
+                0x64 | 0x65 => pfx.seg_gs = true,
+                0xF0 | 0x2E | 0x3E | 0x26 | 0x36 | 0x67 => {}
                 0x40..=0x4F => pfx.rex = b,
                 0xC5 => return self.step_vex2(mem, pfx),
                 0xC4 => return self.step_vex3(mem, pfx),

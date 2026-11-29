@@ -2,10 +2,11 @@
 //! user-mode CPU emulator, and Adobe Host SDK runtime for `.8bf`, `.prm`, `.aex`, and `.aip`
 //! compiled C++ plugins across **iOS, Android, macOS, Linux, Windows, and WebAssembly**.
 
-#![allow(clippy::cognitive_complexity)]
+#![allow(clippy::cognitive_complexity, dead_code)]
 
 pub mod aarch64;
 pub mod crt;
+pub mod elf;
 pub mod host_8bf;
 pub mod host_ae_prm;
 pub mod host_aip;
@@ -91,6 +92,8 @@ pub enum GuestArch {
 pub enum GuestOs {
     Windows,
     MacOs,
+    Linux,
+    Android,
 }
 
 /// Executable container format of the C++ binary plugin.
@@ -99,6 +102,7 @@ pub enum GuestOs {
 pub enum BinaryFormat {
     Pe64,
     MachO64,
+    Elf64,
 }
 
 /// Adobe third-party C++ binary plugin family.
@@ -199,8 +203,10 @@ pub(crate) fn load_any_image<'a>(bytes: &'a [u8], mem: &mut mem::PagedMemory) ->
         pe::load_pe64(bytes, mem)
     } else if macho::is_macho_or_fat(bytes) {
         macho::load_macho64(bytes, mem)
+    } else if elf::is_elf64(bytes) {
+        elf::load_elf64(bytes, mem)
     } else {
-        Err(PluginHostError::InvalidBinary("expected 64-bit PE32+ (.8bf/.prm/.aex/.aip) or Mach-O/Universal (.plugin/.bundle) binary".into()))
+        Err(PluginHostError::InvalidBinary("expected 64-bit PE32+ (.8bf/.prm/.aex/.aip), Mach-O/Universal (.plugin/.bundle), or ELF64 (.so) binary".into()))
     }
 }
 
@@ -226,19 +232,25 @@ pub(crate) fn resolve_plugin_entrypoint(info: &LoadedImageInfo, pipl: &PiplMetad
                 candidates.push(s);
             }
         }
-        (GuestOs::MacOs, GuestArch::AArch64) => {
+        (GuestOs::MacOs | GuestOs::Linux | GuestOs::Android, GuestArch::AArch64) => {
             if let Some(s) = pipl.entry_mac_arm64.as_deref() {
                 candidates.push(s);
             }
             if let Some(s) = pipl.entry_mac_x86_64.as_deref() {
+                candidates.push(s);
+            }
+            if let Some(s) = pipl.entry_win64.as_deref() {
                 candidates.push(s);
             }
         }
-        (GuestOs::MacOs, GuestArch::X86_64) => {
+        (GuestOs::MacOs | GuestOs::Linux | GuestOs::Android, GuestArch::X86_64) => {
             if let Some(s) = pipl.entry_mac_x86_64.as_deref() {
                 candidates.push(s);
             }
             if let Some(s) = pipl.entry_mac_arm64.as_deref() {
+                candidates.push(s);
+            }
+            if let Some(s) = pipl.entry_win64.as_deref() {
                 candidates.push(s);
             }
         }

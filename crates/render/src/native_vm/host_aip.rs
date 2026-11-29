@@ -654,7 +654,7 @@ fn divide_ai_real_bezier(ctx: &mut ThunkCallCtx<'_>) -> Result<()> {
     // - SysV AMD64 / AAPCS64 split counters: `b = arg(0)`, `t = farg_f64(0)`, `b1 = arg(1)`, `b2 = arg(2)`
     let (b_ptr, t_raw, b1_ptr, b2_ptr) = match ctx.os {
         GuestOs::Windows => (ctx.arg(0), ctx.farg_f64(1), ctx.arg(2), ctx.arg(3)),
-        GuestOs::MacOs => (ctx.arg(0), ctx.farg_f64(0), ctx.arg(1), ctx.arg(2)),
+        GuestOs::MacOs | GuestOs::Linux | GuestOs::Android => (ctx.arg(0), ctx.farg_f64(0), ctx.arg(1), ctx.arg(2)),
     };
     if b_ptr <= 0x10000 {
         return Ok(());

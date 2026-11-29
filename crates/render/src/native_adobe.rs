@@ -226,7 +226,11 @@ fn flatten_clip_params(e: &EffectInstance, cx: &FxCtx, specs: &[AeParamSpec]) ->
                 out.push(v);
             }
             AeParamKind::Color { default } => {
-                out.extend_from_slice(default);
+                let r = SLOTS.get(slot_idx).and_then(|&pid| e.param(pid).map(|_| e.f64_at(pid, cx.t))).unwrap_or(default[0]);
+                let g = SLOTS.get(slot_idx + 1).and_then(|&pid| e.param(pid).map(|_| e.f64_at(pid, cx.t))).unwrap_or(default[1]);
+                let b = SLOTS.get(slot_idx + 2).and_then(|&pid| e.param(pid).map(|_| e.f64_at(pid, cx.t))).unwrap_or(default[2]);
+                slot_idx += 3;
+                out.extend_from_slice(&[r, g, b]);
             }
             AeParamKind::Point { default } => {
                 let x = SLOTS.get(slot_idx).and_then(|&pid| e.param(pid).map(|_| e.f64_at(pid, cx.t))).unwrap_or(default[0]);
@@ -467,6 +471,44 @@ mod tests {
                 let sum = inspect_native_adobe_plugin(&bytes, Some("ThresholdRGB.aex")).expect("inspect ThresholdRGB.aex");
                 assert_eq!(sum.kind, PluginKind::NativeAfterEffectsAex);
                 assert!(!sum.name.is_empty());
+                assert_eq!(sum.ui_params.len(), 7);
+
+                let mut proj = Project::default();
+                proj.plugins.push(ProjectPlugin {
+                    id: "thresh_rgb".into(),
+                    name: sum.name.clone(),
+                    kind: sum.kind,
+                    enabled: true,
+                    source_path: Some("ThresholdRGB.aex".into()),
+                    binary_base64: None,
+                    binary_path: Some(Arc::from(cand)),
+                    params: sum.ui_params.clone(),
+                    code: Arc::from(""),
+                });
+                let def = find_effect("native_adobe_plugin").expect("native_adobe_plugin");
+                let mut inst = def.instance();
+                inst.params.insert("plugin_ref".into(), Param::new(ParamValue::Text("plugin:thresh_rgb".into())));
+                inst.params.insert("p1".into(), Param::new(ParamValue::Float(0.5)));
+                inst.params.insert("p2".into(), Param::new(ParamValue::Float(0.5)));
+                inst.params.insert("p3".into(), Param::new(ParamValue::Float(0.5)));
+                inst.params.insert("p4".into(), Param::new(ParamValue::Float(0.0)));
+                inst.params.insert("p5".into(), Param::new(ParamValue::Float(0.0)));
+                inst.params.insert("p6".into(), Param::new(ParamValue::Float(0.0)));
+                let cx = FxCtx {
+                    t: Tick::ZERO,
+                    px_scale: 1.0,
+                    mask_scale: 1.0,
+                    seconds: 0.0,
+                    timecode: "00:00:00:00",
+                    clip_name: "Clip",
+                    project: Some(&proj),
+                    env: None,
+                    frame_rate: 24.0,
+                    working: WorkingSpace::Rec709,
+                };
+                let mut img = Image::filled(1, 1, [0.02, 0.8, 0.02, 1.0]);
+                apply(&mut img, &inst, &cx);
+                assert!(img.px[0] < 0.05 && img.px[1] > 0.90 && img.px[2] < 0.05, "real ThresholdRGB.aex output: {:?}", img.px);
                 break;
             }
         }

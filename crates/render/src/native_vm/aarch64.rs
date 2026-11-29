@@ -3,7 +3,7 @@
 //! loads-stores (`LDR`/`STR`/`LDP`/`STP`), and scalar FP & NEON SIMD instructions.
 
 use super::crt::{GuestVm, HostCallbackHandler, ThunkOutcome};
-use super::mem::{PagedMemory, RETURN_SENTINEL};
+use super::mem::{PagedMemory, RETURN_SENTINEL, TEB_BASE};
 use super::{PluginHostError, Result};
 
 /// Complete `AArch64` user-mode register state.
@@ -13,11 +13,16 @@ pub struct Arm64Cpu {
     pub pc: u64,
     pub v: [u128; 32],   // V0..V31 FP/NEON
     pub nzcv: [bool; 4], // N, Z, C, V
+    pub tpidr_el0: u64,
 }
 
 impl Arm64Cpu {
     pub fn new_call(fn_addr: u64, sp_base: u64, args: &[u64], mem: &mut PagedMemory) -> Result<Self> {
-        let mut cpu = Self { x: [0; 31], sp: sp_base & !15, pc: fn_addr, v: [0; 32], nzcv: [false; 4] };
+        let mut cpu = Self { x: [0; 31], sp: sp_base & !15, pc: fn_addr, v: [0; 32], nzcv: [false; 4], tpidr_el0: TEB_BASE };
+        if mem.read_u64(TEB_BASE).unwrap_or(0) == 0 {
+            mem.write_u64(TEB_BASE, TEB_BASE)?;
+            mem.write_u64(TEB_BASE + 0x28, 0x5A5A_5A5A_C3C3_C3C3)?;
+        }
         for (i, &val) in args.iter().take(8).enumerate() {
             cpu.x[i] = val;
         }
@@ -305,8 +310,37 @@ impl Arm64Cpu {
             self.pc = target;
             return Ok(());
         }
-        if (insn & 0xFFFF_F01F) == 0xD503_201F {
-            return Ok(()); // HINT / BTI / PACIASP NOP-equivalents in user-mode
+        if (insn & 0xFFFF_F01F) == 0xD503_201F || (insn & 0xFFFF_F0FF) == 0xD503_30BF {
+            return Ok(()); // HINT / BTI / PACIASP / DMB / DSB / ISB NOP-equivalents in user-mode
+        }
+        if (insn & 0xFFF0_0000) == 0xD530_0000 {
+            // MRS Xt, sysreg
+            let rt = insn & 0x1F;
+            let sysreg = (insn >> 5) & 0x7FFF;
+            let val = match sysreg {
+                0x5E82 | 0x5E83 => self.tpidr_el0, // TPIDR_EL0 / TPIDRRO_EL0
+                0x5A10 => {
+                    let [n, z, c, v] = self.nzcv;
+                    (u64::from(n) << 31) | (u64::from(z) << 30) | (u64::from(c) << 29) | (u64::from(v) << 28)
+                }
+                _ => 0,
+            };
+            self.wx(rt, true, val);
+            return Ok(());
+        }
+        if (insn & 0xFFF0_0000) == 0xD510_0000 {
+            // MSR sysreg, Xt
+            let rt = insn & 0x1F;
+            let sysreg = (insn >> 5) & 0x7FFF;
+            let val = self.rx(rt, true);
+            match sysreg {
+                0x5E82 => self.tpidr_el0 = val,
+                0x5A10 => {
+                    self.nzcv = [((val >> 31) & 1) != 0, ((val >> 30) & 1) != 0, ((val >> 29) & 1) != 0, ((val >> 28) & 1) != 0];
+                }
+                _ => {}
+            }
+            return Ok(());
         }
         Err(PluginHostError::CpuTrap(format!("unimplemented AArch64 branch/sys {insn:#010x} at {cur_pc:#x}")))
     }

@@ -266,6 +266,39 @@ impl GuestVm {
                 Ok(ThunkOutcome::Int(self.mem.heap_alloc(total, true)?))
             }
             "realloc" => Ok(ThunkOutcome::Int(self.mem.heap_realloc(args[0], args[1] as usize)?)),
+            "posix_memalign" => {
+                let align = (args[1] as usize).max(16);
+                let sz = (args[2] as usize).saturating_add(align);
+                let raw = self.mem.heap_alloc(sz, false)?;
+                let aligned = (raw.saturating_add((align - 1) as u64)) & !((align as u64) - 1);
+                if args[0] != 0 {
+                    self.mem.write_u64(args[0], aligned)?;
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
+            "aligned_alloc" | "memalign" => {
+                let align = (args[0] as usize).max(16);
+                let sz = (args[1] as usize).saturating_add(align);
+                let raw = self.mem.heap_alloc(sz, false)?;
+                let aligned = (raw.saturating_add((align - 1) as u64)) & !((align as u64) - 1);
+                Ok(ThunkOutcome::Int(aligned))
+            }
+            "__cxa_guard_acquire" => {
+                let need_init = args[0] != 0 && self.mem.read_u8(args[0]).unwrap_or(1) == 0;
+                Ok(ThunkOutcome::Int(u64::from(need_init)))
+            }
+            "__cxa_guard_release" => {
+                if args[0] != 0 {
+                    self.mem.write_u8(args[0], 1)?;
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
+            "__cxa_guard_abort" => {
+                if args[0] != 0 {
+                    self.mem.write_u8(args[0], 0)?;
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
             "free" | "??3@YAXPEAX@Z" | "??3@YAXPEAX_K@Z" | "_ZdlPv" | "_ZdaPv" | "PrDisposePtr" => {
                 self.mem.heap_free(args[0]);
                 Ok(ThunkOutcome::Int(0))
@@ -522,17 +555,25 @@ impl GuestVm {
 }
 
 fn normalize_symbol(sym: &str) -> String {
-    if sym.starts_with("??")
-        || sym.starts_with('?')
-        || sym.starts_with("_init")
-        || sym.starts_with("_Init_")
-        || sym.starts_with("_cexit")
-        || sym.starts_with("_Z")
-        || sym.starts_with("_Mtx")
-    {
-        return sym.to_string();
+    let base = sym.split('@').next().unwrap_or(sym);
+    if let Some(rest) = base.strip_prefix("__Z") {
+        return format!("_Z{rest}");
     }
-    sym.strip_prefix('_').unwrap_or(sym).to_string()
+    if let Some(rest) = base.strip_prefix("___") {
+        return format!("__{rest}");
+    }
+    if base.starts_with("__")
+        || base.starts_with("??")
+        || base.starts_with('?')
+        || base.starts_with("_init")
+        || base.starts_with("_Init_")
+        || base.starts_with("_cexit")
+        || base.starts_with("_Z")
+        || base.starts_with("_Mtx")
+    {
+        return base.to_string();
+    }
+    base.strip_prefix('_').unwrap_or(base).to_string()
 }
 
 fn f32_arg(v: f64) -> f32 {
