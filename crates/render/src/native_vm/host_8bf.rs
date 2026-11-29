@@ -482,14 +482,19 @@ impl Filter8bfHost {
 
     /// Executes the `.8bf` C++ filter on `input` and returns the filtered RGBA/channel buffer.
     pub fn execute(&self, input: &ImageBuffer8bf) -> Result<ImageBuffer8bf> {
+        self.execute_with_limits(input, self.limits)
+    }
+
+    /// Executes the `.8bf` C++ filter on `input` with per-invocation resource `limits`.
+    pub fn execute_with_limits(&self, input: &ImageBuffer8bf, limits: Limits) -> Result<ImageBuffer8bf> {
         if input.width == 0 || input.height == 0 {
             return Ok(input.clone());
         }
-        let mut mem = PagedMemory::new(self.limits.max_memory_bytes);
+        let mut mem = PagedMemory::new(limits.max_memory_bytes);
         let (info, _) = load_any_image(&self.binary, &mut mem)?;
         let (_, ep_addr) = resolve_plugin_entrypoint(&info, &self.descriptor.pipl, PluginFormat::Photoshop8bf)?;
 
-        let mut vm = GuestVm::new(info.arch, info.os, mem, self.limits);
+        let mut vm = GuestVm::new(info.arch, info.os, mem, limits);
         vm.bind_imports(&info.imports)?;
         vm.run_dll_attach(info.image_base, info.dll_entry)?;
 
@@ -549,7 +554,7 @@ impl Filter8bfHost {
         // Run Photoshop selector sequence: Parameters(1) -> Prepare(2) -> Start(3) -> Continue(4) loop -> Finish(5)
         for selector in [SELECTOR_PARAMETERS, SELECTOR_PREPARE, SELECTOR_START] {
             vm.mem.write_i16(result_slot, 0)?;
-            vm.reset_fuel(self.limits.instruction_budget);
+            vm.reset_fuel(limits.instruction_budget);
             let _ = vm.call_guest(ep_addr, &[selector, filter_rec, data_slot, result_slot], &mut state)?;
             let code = vm.mem.read_i16(result_slot)?;
             // `Parameters` may return userCanceledErr or unsupported if non-UI, ignore only on Parameters;
@@ -569,7 +574,7 @@ impl Filter8bfHost {
                 let _ = state.advance_state(&mut vm.mem)?;
             }
             vm.mem.write_i16(result_slot, 0)?;
-            vm.reset_fuel(self.limits.instruction_budget);
+            vm.reset_fuel(limits.instruction_budget);
             let _ = vm.call_guest(ep_addr, &[SELECTOR_CONTINUE, filter_rec, data_slot, result_slot], &mut state)?;
             let code = vm.mem.read_i16(result_slot)?;
             if code != 0 {
@@ -587,7 +592,7 @@ impl Filter8bfHost {
         state.flush_active_out(&vm.mem)?;
 
         vm.mem.write_i16(result_slot, 0)?;
-        vm.reset_fuel(self.limits.instruction_budget);
+        vm.reset_fuel(limits.instruction_budget);
         let _ = vm.call_guest(ep_addr, &[SELECTOR_FINISH, filter_rec, data_slot, result_slot], &mut state)?;
 
         Ok(ImageBuffer8bf { width: input.width, height: input.height, channels: input.channels, depth: input.depth, samples: state.dst_samples })

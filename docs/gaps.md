@@ -218,12 +218,12 @@ platforms** G4, G9, G17; **performance** G16; **ecosystem** G11; **measurement**
 - **Have:** AVI / OpenDML import (#598; Motion JPEG, H.264, HEVC, uncompressed video; PCM, MP3,
   MP2, AC-3 audio) and FLAC audio in MP4 / MOV (#603; the decoder gets its STREAMINFO from `dfLa`).
 
-## G11. No plugin hosting
+## G11. Plugin hosting
 
-- **Missing:** VST3 / Audio Units, OpenFX, Premiere / After Effects plug-in APIs, UXP panels
+- **Have (2026-11-29):** Cross-platform `#![forbid(unsafe_code)]`, zero-JIT Premiere `.prm` & After Effects `.aex` C++ binary video effect host (`crates/render/src/native_adobe.rs` + `crates/render/src/native_vm`: dual-ISA `x86_64` + `AArch64` VM, `PE32+` & `Mach-O` / Universal loader, `PF_Cmd_GLOBAL_SETUP` / `PF_Cmd_PARAMS_SETUP` live parameter discovery / `checkout_param` / `PF_WorldSuite2` / `PF_Iterate8Suite1` / `PF_Cmd_RENDER` + classic Premiere `xFilter`) across iOS, Android, macOS, Linux, Windows, and WebAssembly (`plugins.install`, `"Adobe Plug-ins"` folder), verified against shipped `ThresholdRGB.aex`, alongside `.drfx` / DCTL and `.ograf` HTML templates.
+- **Missing:** VST3 / Audio Units, OpenFX, GPU-only `PrGPUFilterModule` / `PF_Cmd_SMART_RENDER` hardware texture SDKs, custom native OS plug-in dialogs, UXP panels
   (#325).
-- **Impact:** many professional editors depend on third-party effects and audio plug-ins.
-- **Needs:** an owner decision (FFI under the `unsafe` rule, AGENTS.md §0.3). **200–400 h.**
+- **Impact:** many professional editors depend on third-party GPU/OpenFX effects and audio plug-ins. **140–280 h.**
 
 ## G12. AI features
 

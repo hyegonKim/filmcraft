@@ -67,10 +67,10 @@ fn effects_list_reports_folders_and_badges() {
     assert_eq!(find("lens_flare")["folder"], "Lights & Glows");
     let listed = |e: &&Value| e["kind"] == "Video" && e["category"][0] == "Video Effects" && e["folder"] != "Obsolete" && e["folder"] != Value::Null;
     let in_folder = |folder: &str| arr.iter().filter(listed).filter(|e| e["folder"] == folder).count();
-    // FilmCraft's own ResolveFX and 3D & Material folders sit beside Premiere's.
-    let (resolve, material) = (in_folder("ResolveFX"), in_folder("3D & Material"));
-    assert_eq!((resolve, material), (6, 3), "FilmCraft's own Video Effects folders");
-    assert_eq!(arr.iter().filter(listed).count() - resolve - material, 102, "Premiere 27's current Video Effects");
+    // FilmCraft's own ResolveFX, 3D & Material, and Adobe Plug-ins folders sit beside Premiere's.
+    let (resolve, material, adobe_plugins) = (in_folder("ResolveFX"), in_folder("3D & Material"), in_folder("Adobe Plug-ins"));
+    assert_eq!((resolve, material, adobe_plugins), (6, 3, 1), "FilmCraft's own Video Effects folders");
+    assert_eq!(arr.iter().filter(listed).count() - resolve - material - adobe_plugins, 102, "Premiere 27's current Video Effects");
 }
 
 #[test]

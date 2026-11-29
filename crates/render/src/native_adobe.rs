@@ -19,6 +19,7 @@ use crate::image::Image;
 use crate::native_vm::{AeParamKind, AeParamSpec, AePrmHost, GuestArch, GuestOs, Limits, PluginFormat, RgbaFrame};
 
 const MAX_CACHED_HOSTS: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_NATIVE_BINARY_BYTES: u64 = 64 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

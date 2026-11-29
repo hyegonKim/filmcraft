@@ -323,6 +323,45 @@ impl GuestVm {
                 }
                 Ok(ThunkOutcome::Int(args[0]))
             }
+            "strcpy_s" => {
+                let dst_sz = (args[1] as usize).min(65536);
+                if args[0] != 0 && dst_sz > 0 {
+                    let s = self.mem.read_cstring(args[2], dst_sz.saturating_sub(1))?;
+                    let copy_len = s.len().min(dst_sz - 1);
+                    self.mem.write_bytes(args[0], &s.as_bytes()[..copy_len])?;
+                    self.mem.write_u8(args[0] + copy_len as u64, 0)?;
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
+            "strncpy_s" => {
+                let dst_sz = (args[1] as usize).min(65536);
+                let count = (args[3] as usize).min(dst_sz.saturating_sub(1));
+                if args[0] != 0 && dst_sz > 0 {
+                    let s = self.mem.read_cstring(args[2], count)?;
+                    let copy_len = s.len().min(count);
+                    self.mem.write_bytes(args[0], &s.as_bytes()[..copy_len])?;
+                    self.mem.write_u8(args[0] + copy_len as u64, 0)?;
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
+            "_Init_thread_header" => {
+                if args[0] != 0 && self.mem.read_i32(args[0]).unwrap_or(0) == 0 {
+                    self.mem.write_i32(args[0], -1)?;
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
+            "_Init_thread_footer" => {
+                if args[0] != 0 {
+                    self.mem.write_i32(args[0], i32::MIN + 1)?;
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
+            "_Init_thread_abort" => {
+                if args[0] != 0 {
+                    self.mem.write_i32(args[0], 0)?;
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
             // Photoshop PLUGIN.dll exports
             "NewPtr" | "NewPtrClear" => {
                 let zeroed = name == "NewPtrClear";
@@ -486,6 +525,7 @@ fn normalize_symbol(sym: &str) -> String {
     if sym.starts_with("??")
         || sym.starts_with('?')
         || sym.starts_with("_init")
+        || sym.starts_with("_Init_")
         || sym.starts_with("_cexit")
         || sym.starts_with("_Z")
         || sym.starts_with("_Mtx")

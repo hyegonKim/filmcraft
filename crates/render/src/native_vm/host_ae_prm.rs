@@ -1,11 +1,12 @@
 //! Adobe After Effects `.aex` & Premiere Pro `.prm` C++ Effect Host SDK runtime.
 //!
 //! Supports:
-//! 1. **AE / Premiere Unified Effect ABI** (`EffectMain` / `EntryPointFunc` / `MainEntry` with
-//!    `PF_Cmd_GLOBAL_SETUP`, `PF_Cmd_PARAMS_SETUP` live `add_param` parameter discovery,
-//!    `PF_Cmd_RENDER` over 8-bit `PF_Pixel` ARGB / 32-bit `PF_PixelFloat` `PF_EffectWorld`,
-//!    `SPBasicSuite` `pica_basicP` @ `+0x180`, `PF_Iterate8Suite1`, `PF_WorldTransformSuite1`,
-//!    `PF_HandleSuite1`, and `PF_ANSICallbacksSuite1`).
+//! 1. **AE / Premiere Unified Effect ABI** (`EffectMain` / `EffectMainExtra` / `EntryPointFunc` / `MainEntry`
+//!    with `PF_Cmd_GLOBAL_SETUP`, `PF_Cmd_PARAMS_SETUP` live `add_param` parameter discovery,
+//!    `in_data->inter.checkout_param` live parameter checkout, `PF_Cmd_RENDER` over 8-bit
+//!    `PF_Pixel` ARGB / 32-bit `PF_PixelFloat` `PF_EffectWorld`, `SPBasicSuite` `pica_basicP` @ `+0x180`,
+//!    `PF_WorldSuite2`, `PF_Iterate8Suite1`, `PF_WorldTransformSuite1`, `PF_HandleSuite1`, and
+//!    `PF_ANSICallbacksSuite1`).
 //! 2. **Premiere Classic Video Filter ABI** (`xFilter` with `fsInitSpec` / `fsExecute` `VideoRecord`).
 
 use std::collections::HashMap;
@@ -17,10 +18,13 @@ use super::mem::PagedMemory;
 use super::{Limits, PluginDescriptor, PluginFormat, PluginHostError, Result, load_any_image, pipl, resolve_plugin_entrypoint};
 
 const PF_CMD_GLOBAL_SETUP: u64 = 1;
-const PF_CMD_PARAMS_SETUP: u64 = 2;
+const PF_CMD_LEGACY_PARAMS_SETUP: u64 = 2;
+const PF_CMD_PARAMS_SETUP: u64 = 4; // Verified against AE_Effect.h & CycoreFXHD\ThresholdRGB.aex jump table
 const PF_CMD_SEQUENCE_SETUP: u64 = 5;
 const PF_CMD_FRAME_SETUP: u64 = 10;
 const PF_CMD_RENDER: u64 = 11;
+
+const PF_PIXEL_FORMAT_ARGB32: u32 = 0x6267_7261; // 'argb' (8-bit PF_Pixel [A, R, G, B])
 
 const PF_PARAM_FIX_SLIDER: i32 = 2;
 const PF_PARAM_ANGLE: i32 = 3;
@@ -47,6 +51,10 @@ const CB_ITERATE8: u32 = 120;
 const CB_ITERATE_FLOAT: u32 = 121;
 const CB_WORLD_COPY: u32 = 130;
 const CB_WORLD_FILL: u32 = 131;
+const CB_WORLD_BLEND: u32 = 132;
+const CB_WORLD_NEW: u32 = 133;
+const CB_WORLD_DISPOSE: u32 = 134;
+const CB_WORLD_GET_PIXEL_FORMAT: u32 = 135;
 const CB_HDL_NEW: u32 = 140;
 const CB_HDL_DISPOSE: u32 = 141;
 const CB_HDL_LOCK: u32 = 142;
@@ -96,11 +104,18 @@ impl RgbaFrame {
 struct AeHostState {
     discovered_params: Vec<AeParamSpec>,
     suite_cache: HashMap<String, u64>,
+    params_ptr_table: u64,
+    params_count: usize,
 }
 
 impl AeHostState {
     fn new() -> Self {
-        Self { discovered_params: Vec::new(), suite_cache: HashMap::new() }
+        Self { discovered_params: Vec::new(), suite_cache: HashMap::new(), params_ptr_table: 0, params_count: 0 }
+    }
+
+    fn set_active_params(&mut self, ptr_table: u64, count: usize) {
+        self.params_ptr_table = ptr_table;
+        self.params_count = count;
     }
 
     fn parse_added_param(&mut self, mem: &PagedMemory, def_ptr: u64) -> Result<()> {
@@ -109,9 +124,15 @@ impl AeHostState {
         }
         let uu_id = mem.read_i32(def_ptr)?;
         let param_type = mem.read_i32(def_ptr + 0x0C)?;
-        let raw_name = mem.read_cstring(def_ptr + 0x10, 32)?;
-        let name = if raw_name.is_empty() { format!("Param {}", self.discovered_params.len() + 1) } else { raw_name };
+        let mut raw_name = mem.read_cstring(def_ptr + 0x10, 32)?;
         let u_off = def_ptr + 0x38;
+        if raw_name.is_empty() && param_type == PF_PARAM_CHECKBOX {
+            let label_ptr = mem.read_u64(u_off + 0x08).unwrap_or(0);
+            if label_ptr != 0 {
+                raw_name = mem.read_cstring(label_ptr, 64).unwrap_or_default();
+            }
+        }
+        let name = if raw_name.is_empty() { format!("Param {}", self.discovered_params.len() + 1) } else { raw_name };
         let kind = match param_type {
             PF_PARAM_FIX_SLIDER => {
                 let val = f64::from(mem.read_i32(u_off)?) / 65536.0;
@@ -173,30 +194,59 @@ impl AeHostState {
         if let Some(&cached) = self.suite_cache.get(suite_name) {
             return Ok(cached);
         }
+        let stub = vm.register_host_callback(CB_ABORT);
         let ptr = match suite_name {
             "PF Iterate8 Suite" => {
                 let s = ctx.mem.heap_alloc(64, true)?;
                 let iter_fn = vm.register_host_callback(CB_ITERATE8);
-                // `iterate`, `iterate_origin`, `iterate_lut`, `iterate_origin_non_clip_src`, `iterate_generic`
+                for i in 0..8 {
+                    ctx.mem.write_u64(s + i * 8, stub)?;
+                }
                 ctx.mem.write_u64(s, iter_fn)?;
                 ctx.mem.write_u64(s + 8, iter_fn)?;
+                ctx.mem.write_u64(s + 24, iter_fn)?;
                 s
             }
             "PF iterateFloat Suite" | "PF IterateFloat Suite" => {
                 let s = ctx.mem.heap_alloc(48, true)?;
                 let iter_fn = vm.register_host_callback(CB_ITERATE_FLOAT);
+                for i in 0..6 {
+                    ctx.mem.write_u64(s + i * 8, stub)?;
+                }
                 ctx.mem.write_u64(s, iter_fn)?;
                 ctx.mem.write_u64(s + 8, iter_fn)?;
                 s
             }
-            "PF World Transform Suite" | "PF World Suite" => {
+            "PF World Suite" => {
+                // `PF_WorldSuite2`: `+0x00` `PF_NewWorld`, `+0x08` `PF_DisposeWorld`, `+0x10` `PF_GetPixelFormat`
+                let s = ctx.mem.heap_alloc(64, true)?;
+                let new_fn = vm.register_host_callback(CB_WORLD_NEW);
+                let disp_fn = vm.register_host_callback(CB_WORLD_DISPOSE);
+                let fmt_fn = vm.register_host_callback(CB_WORLD_GET_PIXEL_FORMAT);
+                for i in 0..8 {
+                    ctx.mem.write_u64(s + i * 8, stub)?;
+                }
+                ctx.mem.write_u64(s, new_fn)?;
+                ctx.mem.write_u64(s + 0x08, disp_fn)?;
+                ctx.mem.write_u64(s + 0x10, fmt_fn)?;
+                s
+            }
+            "PF World Transform Suite" => {
+                // `PF_WorldTransformSuite1`: `+0x00` `composite_rect`, `+0x08` `blend`, `+0x10` `convolve`,
+                // `+0x18` `copy`, `+0x20` `copy_hq`, `+0x28` `transfer_rect`
                 let s = ctx.mem.heap_alloc(96, true)?;
                 let copy_fn = vm.register_host_callback(CB_WORLD_COPY);
+                let blend_fn = vm.register_host_callback(CB_WORLD_BLEND);
                 let fill_fn = vm.register_host_callback(CB_WORLD_FILL);
+                for i in 0..12 {
+                    ctx.mem.write_u64(s + i * 8, stub)?;
+                }
                 ctx.mem.write_u64(s, copy_fn)?;
-                ctx.mem.write_u64(s + 8, copy_fn)?;
-                ctx.mem.write_u64(s + 16, copy_fn)?;
-                ctx.mem.write_u64(s + 24, fill_fn)?;
+                ctx.mem.write_u64(s + 0x08, blend_fn)?;
+                ctx.mem.write_u64(s + 0x18, copy_fn)?;
+                ctx.mem.write_u64(s + 0x20, copy_fn)?;
+                ctx.mem.write_u64(s + 0x28, copy_fn)?;
+                ctx.mem.write_u64(s + 0x30, fill_fn)?;
                 s
             }
             "PF Handle Suite" => {
@@ -215,6 +265,9 @@ impl AeHostState {
             }
             "PF ANSI Suite" => {
                 let s = ctx.mem.heap_alloc(200, true)?;
+                for i in 0..25 {
+                    ctx.mem.write_u64(s + i * 8, stub)?;
+                }
                 let math_names =
                     ["atan", "atan2", "ceil", "cos", "exp", "fabs", "floor", "fmod", "hypot", "log", "log10", "pow", "sin", "sqrt", "tan", "strcpy", "strlen"];
                 for (i, m) in math_names.iter().enumerate() {
@@ -226,7 +279,6 @@ impl AeHostState {
             _ => {
                 // Generic 32-slot zero-returning suite vtable so optional UI/AEGP suite queries succeed cleanly
                 let s = ctx.mem.heap_alloc(256, true)?;
-                let stub = vm.register_host_callback(CB_ABORT);
                 for i in 0..32 {
                     ctx.mem.write_u64(s + i * 8, stub)?;
                 }
@@ -245,7 +297,20 @@ impl HostCallbackHandler for AeHostState {
                 self.parse_added_param(ctx.mem, ctx.arg(2))?;
                 Ok(ThunkOutcome::Int(0))
             }
-            CB_CHECKOUT_PARAM | CB_CHECKIN_PARAM | CB_ABORT | CB_PROGRESS => Ok(ThunkOutcome::Int(0)),
+            CB_CHECKOUT_PARAM => {
+                // `checkout_param(effect_ref, index, what_time, time_step, time_scale, PF_ParamDef *param)`
+                let index = (ctx.arg(1) as i32).max(0) as usize;
+                let out_def = ctx.arg(5);
+                if out_def != 0 && self.params_ptr_table != 0 && index < self.params_count {
+                    let pdef_ptr = ctx.mem.read_u64(self.params_ptr_table + (index as u64) * 8)?;
+                    if pdef_ptr != 0 {
+                        let bytes = ctx.mem.read_vec(pdef_ptr, PARAM_DEF_SIZE)?;
+                        ctx.mem.write_bytes(out_def, &bytes)?;
+                    }
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
+            CB_CHECKIN_PARAM | CB_ABORT | CB_PROGRESS => Ok(ThunkOutcome::Int(0)),
             CB_PICA_ACQUIRE => {
                 let name = ctx.mem.read_cstring(ctx.arg(0), 256)?;
                 let out_suite_ptr = ctx.arg(2);
@@ -290,10 +355,51 @@ impl HostCallbackHandler for AeHostState {
                 Ok(ThunkOutcome::Int(0))
             }
             CB_HDL_SIZE => Ok(ThunkOutcome::Int(ctx.mem.handle_size(ctx.arg(0)) as u64)),
+            CB_WORLD_NEW => {
+                // `PF_NewWorld(effect_ref=arg0, width=arg1, height=arg2, clear=arg3, fmt=arg4, world=arg5)`
+                let w = (ctx.arg(1) as i32).clamp(1, 16384) as usize;
+                let h = (ctx.arg(2) as i32).clamp(1, 16384) as usize;
+                let world = ctx.arg(5);
+                if world != 0 {
+                    let rb = w * 4;
+                    let data_ptr = ctx.mem.heap_alloc((rb * h).max(16), true)?;
+                    ctx.mem.zero_fill(world, 0x58)?;
+                    ctx.mem.write_u32(world + 0x10, 2)?;
+                    ctx.mem.write_u64(world + 0x18, data_ptr)?;
+                    ctx.mem.write_i32(world + 0x20, rb as i32)?;
+                    ctx.mem.write_i32(world + 0x24, w as i32)?;
+                    ctx.mem.write_i32(world + 0x28, h as i32)?;
+                    ctx.mem.write_i32(world + 0x34, w as i32)?;
+                    ctx.mem.write_i32(world + 0x38, h as i32)?;
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
+            CB_WORLD_DISPOSE => {
+                let world = ctx.arg(1);
+                if world > 0x10000 {
+                    let data_ptr = ctx.mem.read_u64(world + 0x18).unwrap_or(0);
+                    if data_ptr != 0 {
+                        ctx.mem.heap_free(data_ptr);
+                    }
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
+            CB_WORLD_GET_PIXEL_FORMAT => {
+                let out_fmt = ctx.arg(1);
+                if out_fmt != 0 {
+                    ctx.mem.write_u32(out_fmt, PF_PIXEL_FORMAT_ARGB32)?;
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
             CB_WORLD_COPY => {
                 // `copy(effect_ref, src_world, dst_world, src_rect, dst_rect)` or `(src_world, dst_world, ...)`
                 let (src_w, dst_w) = if ctx.arg(0) == 0xAE00_0001 { (ctx.arg(1), ctx.arg(2)) } else { (ctx.arg(0), ctx.arg(1)) };
                 copy_effect_world(ctx.mem, src_w, dst_w)?;
+                Ok(ThunkOutcome::Int(0))
+            }
+            CB_WORLD_BLEND => {
+                // `blend(effect_ref=arg0, src1=arg1, src2=arg2, ratio_fixed=arg3, dst=arg4)`
+                blend_effect_worlds(ctx.mem, ctx.arg(1), ctx.arg(2), ctx.arg(3) as i32, ctx.arg(4))?;
                 Ok(ThunkOutcome::Int(0))
             }
             CB_WORLD_FILL => Ok(ThunkOutcome::Int(0)),
@@ -320,7 +426,7 @@ impl HostCallbackHandler for AeHostState {
 }
 
 fn copy_effect_world(mem: &mut PagedMemory, src_world: u64, dst_world: u64) -> Result<()> {
-    if src_world == 0 || dst_world == 0 {
+    if src_world <= 0x10000 || dst_world <= 0x10000 {
         return Ok(());
     }
     let src_data = mem.read_u64(src_world + 0x18)?;
@@ -333,6 +439,29 @@ fn copy_effect_world(mem: &mut PagedMemory, src_world: u64, dst_world: u64) -> R
         mem.write_bytes(dst_data, &buf)?;
     }
     Ok(())
+}
+
+fn blend_effect_worlds(mem: &mut PagedMemory, src1: u64, src2: u64, ratio_fixed: i32, dst: u64) -> Result<()> {
+    if src1 <= 0x10000 || src2 <= 0x10000 || dst <= 0x10000 {
+        return Ok(());
+    }
+    let d1 = mem.read_u64(src1 + 0x18)?;
+    let d2 = mem.read_u64(src2 + 0x18)?;
+    let dd = mem.read_u64(dst + 0x18)?;
+    let rb = mem.read_i32(dst + 0x20)?.max(0) as usize;
+    let h = mem.read_i32(dst + 0x28)?.max(0) as usize;
+    let bytes = rb.saturating_mul(h).min(64 << 20);
+    if d1 == 0 || d2 == 0 || dd == 0 || bytes == 0 {
+        return Ok(());
+    }
+    let t = (f64::from(ratio_fixed) / 65536.0).clamp(0.0, 1.0);
+    let b1 = mem.read_vec(d1, bytes)?;
+    let b2 = mem.read_vec(d2, bytes)?;
+    let mut out = vec![0u8; bytes];
+    for i in 0..bytes {
+        out[i] = (f64::from(b1[i]) * (1.0 - t) + f64::from(b2[i]) * t + 0.5).clamp(0.0, 255.0) as u8;
+    }
+    mem.write_bytes(dd, &out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -354,7 +483,6 @@ fn run_iterate8_loop(
     let dst_rb = ctx.mem.read_i32(dst_world + 0x20)?.max(0) as u64;
     let (src_data, src_rb) =
         if src_world != 0 { (ctx.mem.read_u64(src_world + 0x18)?, ctx.mem.read_i32(src_world + 0x20)?.max(0) as u64) } else { (dst_data, dst_rb) };
-    // Swap `ctx.mem` back into `vm.mem` temporarily while calling guest pixel callback!
     std::mem::swap(&mut vm.mem, ctx.mem);
     let mut call_err: Option<PluginHostError> = None;
     'outer: for y in 0..h {
@@ -483,13 +611,11 @@ impl AePrmHost {
         };
 
         let mut host = Self { binary: bytes, descriptor, params: Vec::new(), is_legacy_premiere_xfilter, limits, session: None, global_setup_count: 0 };
-        if !is_legacy_premiere_xfilter {
-            // Initialize persistent VM (`GLOBAL_SETUP` + `PARAMS_SETUP` + `SEQUENCE_SETUP`) once!
-            if host.ensure_session().is_ok()
-                && let Some(sess) = &host.session
-            {
-                host.params = sess.active_specs.clone();
-            }
+        if !is_legacy_premiere_xfilter
+            && host.ensure_session().is_ok()
+            && let Some(sess) = &host.session
+        {
+            host.params = sess.active_specs.clone();
         }
         Ok(host)
     }
@@ -525,6 +651,10 @@ impl AePrmHost {
         copy_handles_out_to_in(&mut vm.mem, in_data, out_data)?;
         vm.reset_fuel(self.limits.instruction_budget);
         let _ = vm.call_guest(ep_addr, &[PF_CMD_PARAMS_SETUP, in_data, out_data, 0, 0, 0], &mut state)?;
+        if state.discovered_params.is_empty() {
+            vm.reset_fuel(self.limits.instruction_budget);
+            let _ = vm.call_guest(ep_addr, &[PF_CMD_LEGACY_PARAMS_SETUP, in_data, out_data, 0, 0, 0], &mut state);
+        }
         let active_specs = if !state.discovered_params.is_empty() { state.discovered_params.clone() } else { self.params.clone() };
 
         let count = active_specs.len() + 1;
@@ -533,6 +663,7 @@ impl AePrmHost {
             let pdef = vm.mem.heap_alloc(PARAM_DEF_SIZE, true)?;
             vm.mem.write_u64(params_ptr_table + (idx as u64) * 8, pdef)?;
         }
+        state.set_active_params(params_ptr_table, count);
         vm.mem.write_i32(in_data + 0xCC, count as i32)?;
         vm.reset_fuel(self.limits.instruction_budget);
         let _ = vm.call_guest(ep_addr, &[PF_CMD_SEQUENCE_SETUP, in_data, out_data, params_ptr_table, 0, 0], &mut state);
@@ -571,7 +702,6 @@ impl AePrmHost {
             Err(PluginHostError::Abi("missing prepared AE/PRM session".into()))
         };
         if outcome.is_err() {
-            // Reset persistent VM on trap/error so future frames recover cleanly.
             self.session = None;
         }
         outcome
@@ -601,13 +731,19 @@ impl AePrmHost {
         copy_handles_out_to_in(&mut vm.mem, in_data, out_data)?;
         vm.reset_fuel(self.limits.instruction_budget);
         let _ = vm.call_guest(ep_addr, &[PF_CMD_PARAMS_SETUP, in_data, out_data, 0, 0, 0], &mut state)?;
+        if state.discovered_params.is_empty() {
+            vm.reset_fuel(self.limits.instruction_budget);
+            let _ = vm.call_guest(ep_addr, &[PF_CMD_LEGACY_PARAMS_SETUP, in_data, out_data, 0, 0, 0], &mut state);
+        }
         let active_specs = if !state.discovered_params.is_empty() { state.discovered_params.clone() } else { self.params.clone() };
 
         // 2. Build input & output 8-bit ARGB `PF_EffectWorld` + `params[]` pointer array
         let (src_world, src_pixels_ptr) = alloc_argb8_world(&mut vm.mem, input)?;
         let (dst_world, dst_pixels_ptr) = alloc_argb8_world(&mut vm.mem, input)?;
         let params_array_ptr = build_params_array(&mut vm.mem, src_world, &active_specs, param_values)?;
-        vm.mem.write_i32(in_data + 0xCC, (active_specs.len() + 1) as i32)?;
+        let total_params = active_specs.len() + 1;
+        state.set_active_params(params_array_ptr, total_params);
+        vm.mem.write_i32(in_data + 0xCC, total_params as i32)?;
 
         let _ = vm.call_guest(ep_addr, &[PF_CMD_SEQUENCE_SETUP, in_data, out_data, params_array_ptr, dst_world, 0], &mut state);
         copy_handles_out_to_in(&mut vm.mem, in_data, out_data)?;
@@ -633,15 +769,12 @@ impl AePrmHost {
         vm.bind_imports(&info.imports)?;
         vm.run_dll_attach(info.image_base, info.dll_entry)?;
 
-        // Classic Premiere `VideoRecord` (`theData` is a `Handle` -> `VideoRecord*`):
-        // `+0x00`: `src_ppix_ptr`, `+0x08`: `dst_ppix_ptr`, `+0x10`: `width: i32`, `+0x14`: `height: i32`, `+0x18`: `rowbytes: i32`
         let rowbytes = (input.width as usize) * 4;
         let total = rowbytes * (input.height as usize);
         let src_px = vm.mem.heap_alloc(total, true)?;
         let dst_px = vm.mem.heap_alloc(total, true)?;
         let mut raw = vec![0u8; total];
         for (i, px) in input.pixels.iter().enumerate() {
-            // Premiere BGRA8 layout `[B, G, R, A]`
             raw[i * 4] = (px[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             raw[i * 4 + 1] = (px[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             raw[i * 4 + 2] = (px[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -659,7 +792,6 @@ impl AePrmHost {
         vm.mem.write_i32(video_rec + 0x18, rowbytes as i32)?;
 
         let mut state = AeHostState::new();
-        // selector 2 = fsExecute
         let err = vm.call_guest(ep_addr, &[2, video_rec_hdl], &mut state)? as i32;
         if err < 0 {
             return Err(PluginHostError::PluginError(err));
@@ -675,8 +807,8 @@ impl AePrmHost {
 
 fn build_in_out_data(vm: &mut GuestVm, width: u32, height: u32, time_seconds: f64, fmt: PluginFormat) -> Result<(u64, u64)> {
     let in_data = vm.mem.heap_alloc(0x200, true)?;
-    let out_data = vm.mem.heap_alloc(0x1A0, true)?;
-    let utils = vm.mem.heap_alloc(0x100, true)?;
+    let out_data = vm.mem.heap_alloc(0x1C0, true)?;
+    let utils = vm.mem.heap_alloc(0x200, true)?;
     let sp_basic = vm.mem.heap_alloc(64, true)?;
 
     let checkout_fn = vm.register_host_callback(CB_CHECKOUT_PARAM);
@@ -705,13 +837,20 @@ fn build_in_out_data(vm: &mut GuestVm, width: u32, height: u32, time_seconds: f6
     vm.mem.write_u64(sp_basic + 0x20, fr)?;
     vm.mem.write_u64(sp_basic + 0x28, ra)?;
 
-    // PF_UtilCallbacks basic pointers
+    // `PF_UtilCallbacks` (64 slots filled with benign zero-returning stub; verified at `in_data + 0xB0`)
+    for i in 0..64 {
+        vm.mem.write_u64(utils + i * 8, abort_fn)?;
+    }
     let iter8 = vm.register_host_callback(CB_ITERATE8);
     let wcopy = vm.register_host_callback(CB_WORLD_COPY);
+    let wblend = vm.register_host_callback(CB_WORLD_BLEND);
     vm.mem.write_u64(utils + 0x18, iter8)?;
     vm.mem.write_u64(utils + 0x28, wcopy)?;
+    vm.mem.write_u64(utils + 0x30, wblend)?;
+    vm.mem.write_u64(utils + 0x40, wcopy)?;
 
     vm.mem.write_u64(in_data + 0x98, utils)?;
+    vm.mem.write_u64(in_data + 0xB0, utils)?; // Exact 64-bit `in_data->utils` offset
     vm.mem.write_u64(in_data + 0xB8, 0xAE00_0001)?; // effect_ref
     vm.mem.write_i32(in_data + 0xBC, 1)?; // PF_Quality_HI
     vm.mem.write_u16(in_data + 0xC0, 13)?;
@@ -761,6 +900,13 @@ fn alloc_argb8_world(mem: &mut PagedMemory, frame: &RgbaFrame) -> Result<(u64, u
     let rowbytes = (frame.width as usize) * 4;
     let total = rowbytes * (frame.height as usize);
     let data_ptr = mem.heap_alloc(total.max(16), true)?;
+    write_argb8_pixels_into(mem, world, data_ptr, frame)?;
+    Ok((world, data_ptr))
+}
+
+fn write_argb8_pixels_into(mem: &mut PagedMemory, world: u64, data_ptr: u64, frame: &RgbaFrame) -> Result<()> {
+    let rowbytes = (frame.width as usize) * 4;
+    let total = rowbytes * (frame.height as usize);
     let mut raw = vec![0u8; total];
     for (i, px) in frame.pixels.iter().enumerate() {
         // After Effects 8-bit `PF_Pixel` order is `[alpha, red, green, blue]`!
@@ -779,7 +925,7 @@ fn alloc_argb8_world(mem: &mut PagedMemory, frame: &RgbaFrame) -> Result<(u64, u
     mem.write_i32(world + 0x38, frame.height as i32)?;
     mem.write_i32(world + 0x3C, 1)?;
     mem.write_i32(world + 0x40, 1)?;
-    Ok((world, data_ptr))
+    Ok(())
 }
 
 fn read_argb8_world(mem: &PagedMemory, data_ptr: u64, width: u32, height: u32) -> Result<RgbaFrame> {
@@ -795,96 +941,18 @@ fn read_argb8_world(mem: &PagedMemory, data_ptr: u64, width: u32, height: u32) -
 fn build_params_array(mem: &mut PagedMemory, src_world: u64, specs: &[AeParamSpec], values: &[f64]) -> Result<u64> {
     let count = specs.len() + 1;
     let ptr_table = mem.heap_alloc(count * 8, true)?;
-
-    // Slot 0: input layer (`PF_LayerDef` copied into `param0 + 0x38`)
-    let p0 = mem.heap_alloc(PARAM_DEF_SIZE, true)?;
-    let world_bytes = mem.read_vec(src_world, 0x58)?;
-    mem.write_i32(p0 + 0x0C, 1)?; // PF_Param_LAYER
-    mem.write_bytes(p0 + 0x38, &world_bytes)?;
-    mem.write_u64(ptr_table, p0)?;
-
-    let mut val_cursor = 0usize;
-    for (idx, spec) in specs.iter().enumerate() {
+    for idx in 0..count {
         let pdef = mem.heap_alloc(PARAM_DEF_SIZE, true)?;
-        mem.write_i32(pdef, spec.id)?;
-        mem.write_i32(pdef + 0x0C, spec.raw_type)?;
-        let u_off = pdef + 0x38;
-        match &spec.kind {
-            AeParamKind::Slider { default, .. } => {
-                let v = values.get(val_cursor).copied().unwrap_or(*default);
-                val_cursor += 1;
-                if spec.raw_type == PF_PARAM_FLOAT_SLIDER {
-                    mem.write_f64(u_off, v)?;
-                } else {
-                    mem.write_i32(u_off, (v * 65536.0).round() as i32)?;
-                }
-            }
-            AeParamKind::Angle { default } => {
-                let v = values.get(val_cursor).copied().unwrap_or(*default);
-                val_cursor += 1;
-                mem.write_i32(u_off, (v * 65536.0).round() as i32)?;
-            }
-            AeParamKind::Checkbox { default } => {
-                let v = values.get(val_cursor).map_or(*default, |&x| x != 0.0);
-                val_cursor += 1;
-                mem.write_i32(u_off, i32::from(v))?;
-            }
-            AeParamKind::Color { default } => {
-                let r = values.get(val_cursor).copied().unwrap_or(default[0]);
-                let g = values.get(val_cursor + 1).copied().unwrap_or(default[1]);
-                let b = values.get(val_cursor + 2).copied().unwrap_or(default[2]);
-                let a = values.get(val_cursor + 3).copied().unwrap_or(default[3]);
-                val_cursor += 4;
-                mem.write_u8(u_off, (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)?;
-                mem.write_u8(u_off + 1, (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)?;
-                mem.write_u8(u_off + 2, (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)?;
-                mem.write_u8(u_off + 3, (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)?;
-            }
-            AeParamKind::Point { default } => {
-                let x = values.get(val_cursor).copied().unwrap_or(default[0]);
-                let y = values.get(val_cursor + 1).copied().unwrap_or(default[1]);
-                val_cursor += 2;
-                mem.write_i32(u_off, (x * 65536.0).round() as i32)?;
-                mem.write_i32(u_off + 4, (y * 65536.0).round() as i32)?;
-            }
-            AeParamKind::Popup { default, .. } => {
-                let v = values.get(val_cursor).map_or(*default, |&x| x.max(0.0) as u32);
-                val_cursor += 1;
-                mem.write_i32(u_off, (v + 1) as i32)?;
-            }
-        }
-        mem.write_u64(ptr_table + ((idx + 1) as u64) * 8, pdef)?;
+        mem.write_u64(ptr_table + (idx as u64) * 8, pdef)?;
     }
+    update_params_table_in_place(mem, ptr_table, src_world, specs, values)?;
     Ok(ptr_table)
-}
-
-fn write_argb8_pixels_into(mem: &mut PagedMemory, world: u64, data_ptr: u64, frame: &RgbaFrame) -> Result<()> {
-    let rowbytes = (frame.width as usize) * 4;
-    let total = rowbytes * (frame.height as usize);
-    let mut raw = vec![0u8; total];
-    for (i, px) in frame.pixels.iter().enumerate() {
-        raw[i * 4] = (px[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        raw[i * 4 + 1] = (px[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        raw[i * 4 + 2] = (px[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        raw[i * 4 + 3] = (px[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-    }
-    mem.write_bytes(data_ptr, &raw)?;
-    mem.write_u32(world + 0x10, 2)?;
-    mem.write_u64(world + 0x18, data_ptr)?;
-    mem.write_i32(world + 0x20, rowbytes as i32)?;
-    mem.write_i32(world + 0x24, frame.width as i32)?;
-    mem.write_i32(world + 0x28, frame.height as i32)?;
-    mem.write_i32(world + 0x34, frame.width as i32)?;
-    mem.write_i32(world + 0x38, frame.height as i32)?;
-    mem.write_i32(world + 0x3C, 1)?;
-    mem.write_i32(world + 0x40, 1)?;
-    Ok(())
 }
 
 fn update_params_table_in_place(mem: &mut PagedMemory, ptr_table: u64, src_world: u64, specs: &[AeParamSpec], values: &[f64]) -> Result<()> {
     let p0 = mem.read_u64(ptr_table)?;
     let world_bytes = mem.read_vec(src_world, 0x58)?;
-    mem.write_i32(p0 + 0x0C, 1)?;
+    mem.write_i32(p0 + 0x0C, 1)?; // PF_Param_LAYER
     mem.write_bytes(p0 + 0x38, &world_bytes)?;
 
     let mut val_cursor = 0usize;
@@ -960,11 +1028,13 @@ fn exec_prepared_render(sess: &mut AePreparedSession, input: &RgbaFrame, param_v
     write_argb8_pixels_into(&mut sess.vm.mem, sess.src_world, sess.src_pixels_ptr, input)?;
     write_argb8_pixels_into(&mut sess.vm.mem, sess.dst_world, sess.dst_pixels_ptr, input)?;
     update_params_table_in_place(&mut sess.vm.mem, sess.params_ptr_table, sess.src_world, &sess.active_specs, param_values)?;
+    let total_params = sess.active_specs.len() + 1;
+    sess.state.set_active_params(sess.params_ptr_table, total_params);
 
     let safe_fps = if fps.is_finite() && fps > 0.0 { fps.clamp(1.0, 240.0) } else { 30.0 };
     let cur_time = (time_seconds.max(0.0) * 1000.0).round() as i32;
     let time_step = (1000.0 / safe_fps).round().max(1.0) as i32;
-    sess.vm.mem.write_i32(sess.in_data + 0xCC, (sess.active_specs.len() + 1) as i32)?;
+    sess.vm.mem.write_i32(sess.in_data + 0xCC, total_params as i32)?;
     sess.vm.mem.write_i32(sess.in_data + 0xE0, cur_time)?;
     sess.vm.mem.write_i32(sess.in_data + 0xE4, time_step)?;
     sess.vm.mem.write_i32(sess.in_data + 0xFC, input.width as i32)?;

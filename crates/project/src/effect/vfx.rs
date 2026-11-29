@@ -1474,7 +1474,7 @@ mod tests {
         // nothing else sits in the current folders
         for d in effect_defs().iter().filter(|d| d.kind == EffectKind::Video && d.category.first() == Some(&"Video Effects")) {
             let f = d.category[1];
-            if matches!(f, "Obsolete" | "ResolveFX" | "3D & Material") {
+            if matches!(f, "Obsolete" | "ResolveFX" | "3D & Material" | "Adobe Plug-ins") {
                 continue;
             }
             let listed = CATALOGUE.iter().any(|(cf, names)| *cf == f && names.contains(&d.name));

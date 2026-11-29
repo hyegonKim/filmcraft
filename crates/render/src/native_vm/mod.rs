@@ -2,6 +2,8 @@
 //! user-mode CPU emulator, and Adobe Host SDK runtime for `.8bf`, `.prm`, `.aex`, and `.aip`
 //! compiled C++ plugins across **iOS, Android, macOS, Linux, Windows, and WebAssembly**.
 
+#![allow(clippy::cognitive_complexity)]
+
 pub mod aarch64;
 pub mod crt;
 pub mod host_8bf;
@@ -19,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 pub use host_8bf::{Filter8bfHost, ImageBuffer8bf, PixelDepth8bf};
 pub use host_ae_prm::{AeParamKind, AeParamSpec, AePrmHost, RgbaFrame};
-pub use host_aip::{AipBezierSegment, AipHost, AipSubpath};
+pub use host_aip::{AipBezierSegment, AipHost, AipRegistrationProbe, AipSubpath};
 pub use pipl::PiplMetadata;
 
 /// Errors returned by the cross-platform C++ binary plugin loader and VM.
@@ -203,7 +205,11 @@ pub(crate) fn load_any_image<'a>(bytes: &'a [u8], mem: &mut mem::PagedMemory) ->
 }
 
 fn infer_format_from_exports(exports: &BTreeMap<String, u64>) -> PluginFormat {
-    if exports.contains_key("EntryPointFunc") || exports.contains_key("EffectMain") || exports.contains_key("MainEntry") {
+    if exports.contains_key("EntryPointFunc")
+        || exports.contains_key("EffectMain")
+        || exports.contains_key("EffectMainExtra")
+        || exports.contains_key("MainEntry")
+    {
         PluginFormat::AfterEffectsAex
     } else if exports.contains_key("xFilter") || exports.contains_key("xGPUFilterEntry") {
         PluginFormat::PremierePrm
@@ -239,8 +245,8 @@ pub(crate) fn resolve_plugin_entrypoint(info: &LoadedImageInfo, pipl: &PiplMetad
     }
     let defaults: &[&str] = match format {
         PluginFormat::Photoshop8bf => &["PluginMain", "_PluginMain", "FilterMain"],
-        PluginFormat::PremierePrm => &["EffectMain", "EntryPointFunc", "MainEntry", "xFilter", "PluginMain"],
-        PluginFormat::AfterEffectsAex => &["EntryPointFunc", "EffectMain", "MainEntry", "PluginMain"],
+        PluginFormat::PremierePrm => &["EffectMain", "EffectMainExtra", "EntryPointFunc", "MainEntry", "xFilter", "PluginMain"],
+        PluginFormat::AfterEffectsAex => &["EntryPointFunc", "EffectMain", "EffectMainExtra", "MainEntry", "PluginMain"],
         PluginFormat::IllustratorAip => &["PluginMain", "_PluginMain", "Main"],
     };
     candidates.extend_from_slice(defaults);
