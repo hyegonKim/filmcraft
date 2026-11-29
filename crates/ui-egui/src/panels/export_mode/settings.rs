@@ -323,8 +323,8 @@ pub(super) fn settings_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: R
                         let keep = ex.settings.clone();
                         ex.settings = ExportSettings {
                             format: f,
-                            frame_size: keep.frame_size,
-                            frame_rate: keep.frame_rate,
+                            frame_size: keep.frame_size.filter(|_| f != Format::DvRaw),
+                            frame_rate: keep.frame_rate.filter(|r| f != Format::DvRaw || [FrameRate::FPS_25, FrameRate::FPS_29_97].contains(r)),
                             effects: keep.effects,
                             metadata: keep.metadata,
                             ..Default::default()
@@ -341,12 +341,25 @@ pub(super) fn settings_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: R
             ui.add_space(8.0);
             let s = &mut ex.settings;
             if s.has_video() && section(ui, &mut reg, &mut ex.open_sections, "video", tl!("Video"), &t) {
-                video_section(ui, &mut reg, s, &t, seq_w, seq_h, seq_hdr);
+                if s.format == Format::DvRaw {
+                    row(ui, &t, tl!("Frame Rate"), |ui| {
+                        let rates = [None, Some(FrameRate::FPS_25), Some(FrameRate::FPS_29_97)];
+                        let names = [tl!("Match Source"), "PAL (720 × 576, 25 fps)", "NTSC (720 × 480, 29.97 fps)"];
+                        let current = rates.iter().position(|&rate| rate == s.frame_rate).unwrap_or(0);
+                        if let Some(i) = combo(ui, &mut reg, "export.video.rate", names[current], &opts(&names), 210.0) {
+                            s.frame_rate = rates[i];
+                            s.frame_size = None;
+                            s.pixel_aspect = None;
+                        }
+                    });
+                } else {
+                    video_section(ui, &mut reg, s, &t, seq_w, seq_h, seq_hdr);
+                }
             }
             if (s.has_audio()
                 || !s.has_video()
                 || s.format.is_mp4_video()
-                || matches!(s.format, Format::ProRes | Format::DnxHr | Format::Apv | Format::Mjpeg)
+                || matches!(s.format, Format::ProRes | Format::DnxHr | Format::Apv | Format::Mjpeg | Format::DvRaw)
                 || s.format.is_mxf())
                 && !s.is_image_sequence()
                 && s.format != Format::Gif
@@ -684,6 +697,19 @@ fn audio_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
         if !s.include_audio {
             return;
         }
+    }
+    if s.format == Format::DvRaw {
+        row(ui, t, tl!("Audio Format"), |ui| ui.label(tl!("Uncompressed (PCM)")));
+        row(ui, t, tl!("Sample Rate"), |ui| ui.label("48000 Hz"));
+        row(ui, t, tl!("Sample Size"), |ui| ui.label(tl!("16 bit")));
+        row(ui, t, tl!("Channels"), |ui| {
+            let names = [tl!("Mono"), tl!("Stereo")];
+            let current = usize::from(s.audio.channels > 1);
+            if let Some(i) = combo(ui, reg, "export.audio.channels", names[current], &opts(&names), 120.0) {
+                s.audio.channels = [1, 2][i];
+            }
+        });
+        return;
     }
     row(ui, t, tl!("Audio Format"), |ui| {
         let fixed = audio_only || s.format.is_mxf();

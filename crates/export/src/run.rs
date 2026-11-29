@@ -96,6 +96,10 @@ fn export_here(project: &Arc<Project>, seq: ItemId, settings: &ExportSettings, s
     let (bytes, nframes) = match settings.format {
         Format::Aac => aac_out::export(project, seq, settings, range, sources, progress)?,
         Format::Mp3 => mp3_out::export(project, seq, settings, range, sources, progress)?,
+        #[cfg(not(target_arch = "wasm32"))]
+        Format::DvRaw => crate::raw_dv_out::export(project, seq, settings, range, sources, progress)?,
+        #[cfg(target_arch = "wasm32")]
+        Format::DvRaw => return Err(ExportError::Unsupported("raw DV25 export requires a native build".into())),
         Format::Wav | Format::Aiff | Format::Flac => {
             let mut a = audio_out::AudioOut::new(project.clone(), seq, settings, range)?;
             let (ch, sr, fmt) = (a.channels as u16, a.sr, settings.audio.sample_format());

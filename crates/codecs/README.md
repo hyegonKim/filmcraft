@@ -5,6 +5,16 @@ hardware decoders. It provides container openers, GOP-aware video seeking, packe
 and standalone audio imports. See the crate-level API documentation in `src/lib.rs` and
 [`docs/architecture.md`](../../docs/architecture.md) for the source and decoder interfaces.
 
+## Raw DV25 import
+
+Raw DIF streams (.dv and .dif) are opened by their DIF headers. The built-in decoder
+supports PAL 720×576 at 25 fps and NTSC 720×480 at 30000/1001 fps, 4:3 or 16:9 display
+aspect ratios, and embedded stereo 16-bit PCM at 32, 44.1 or 48 kHz. Video seeks
+read one independent DIF frame. Audio reads use the AAUX sample counts.
+
+The decoder and encoder follow IEC 61834-2, IEC 61834-4 and SMPTE 314M. The tests use
+synthetic media and check both directions with FFmpeg's external DV encoder and decoder.
+
 ## Symphonia audio failure handling (#2798)
 
 Symphonia remains an unmodified MPL-2.0 dependency. Its decoder construction, packet decoding,

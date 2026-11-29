@@ -548,7 +548,16 @@ impl ExportSettings {
             w &= !1;
             h &= !1;
         }
-        let rate = self.frame_rate.filter(|r| r.num > 0 && r.den > 0).unwrap_or(seq_rate);
+        let rate = if self.format == Format::DvRaw {
+            let system = self
+                .frame_rate
+                .and_then(filmcraft_codecs::dv::Dv25::from_rate)
+                .unwrap_or_else(|| filmcraft_codecs::dv::Dv25::default_for(seq_rate));
+            (w, h) = (filmcraft_codecs::dv::WIDTH, system.height());
+            system.rate()
+        } else {
+            self.frame_rate.filter(|r| r.num > 0 && r.den > 0).unwrap_or(seq_rate)
+        };
         let fps = rate.num as f64 / rate.den as f64;
         let target = match self.adaptive_bitrate {
             Some(bpp) if bpp > 0.0 => ((w as f64 * h as f64 * fps * bpp as f64) / 1000.0).round() as u32,
@@ -565,7 +574,12 @@ impl ExportSettings {
             6.. => 6,
             _ => 2,
         };
-        Resolved { width: w, height: h, rate, sample_rate: self.audio.sample_rate.unwrap_or(seq_sr), channels, target_kbps: target, max_kbps: max, keyint }
+        let (sample_rate, channels) = if self.format == Format::DvRaw {
+            (filmcraft_codecs::dv::EXPORT_AUDIO_RATE, channels.min(2))
+        } else {
+            (self.audio.sample_rate.unwrap_or(seq_sr), channels)
+        };
+        Resolved { width: w, height: h, rate, sample_rate, channels, target_kbps: target, max_kbps: max, keyint }
     }
 
     /// The sample rate, channel count and bit rate (kbit/s) of the MP3 stream these settings
@@ -582,6 +596,9 @@ impl ExportSettings {
     /// Whether the audio codec and container of this export store samples as `f`: PCM in WAV,
     /// AIFF and QuickTime takes all four, MXF integers only; FLAC integers only; AAC and MP3 none.
     pub fn supports_sample_format(&self, f: SampleFormat) -> bool {
+        if self.format == Format::DvRaw {
+            return f == SampleFormat::Int16;
+        }
         match self.audio_codec() {
             AudioCodec::Aac | AudioCodec::Mp3 => false,
             AudioCodec::Flac => !f.is_float(),
@@ -593,7 +610,7 @@ impl ExportSettings {
     pub fn audio_codec(&self) -> AudioCodec {
         match (self.format, self.audio.codec) {
             (Format::Flac, _) => AudioCodec::Flac,
-            (Format::Wav | Format::Aiff | Format::MxfOp1a | Format::MxfOpAtom, _) => AudioCodec::Pcm,
+            (Format::Wav | Format::Aiff | Format::MxfOp1a | Format::MxfOpAtom | Format::DvRaw, _) => AudioCodec::Pcm,
             (Format::Aac, _) => AudioCodec::Aac,
             (Format::Mp3, _) => AudioCodec::Mp3,
             // MP4 and QuickTime both carry FLAC (`fLaC` + `dfLa`)
@@ -628,6 +645,7 @@ impl ExportSettings {
         let px = r.width as f64 * r.height as f64;
         let video_bps = match self.video_format() {
             Format::Aac | Format::Mp3 => 0.0,
+            Format::DvRaw => filmcraft_codecs::dv::Dv25::from_rate(r.rate).map_or(0.0, |sys| 8.0 * sys.frame_bytes() as f64 * fps),
             Format::H264 | Format::Hevc | Format::Av1 => r.target_kbps as f64 * 1000.0,
             Format::ProRes => crate::prores_profile(&self.prores_profile).nominal_mbps_1080p30() * 1e6 * px / (1920.0 * 1080.0) * fps / 29.97,
             Format::DnxHr => {
@@ -664,7 +682,9 @@ impl ExportSettings {
             Format::Gif => px * 0.6 * 8.0 * fps,
             Format::Wav | Format::Aiff | Format::Flac | Format::MxfOp1a | Format::MxfOpAtom => 0.0,
         };
-        let audio_bps = if self.has_audio() || self.format.is_audio_only() {
+        let audio_bps = if self.format == Format::DvRaw {
+            0.0 // PCM occupies a fixed part of each DIF frame.
+        } else if self.has_audio() || self.format.is_audio_only() {
             let pcm = r.sample_rate as f64 * r.channels as f64 * f64::from(self.audio.sample_format().bits());
             match self.audio_codec() {
                 AudioCodec::Aac => self.audio.bitrate_kbps as f64 * 1000.0,

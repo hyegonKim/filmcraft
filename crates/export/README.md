@@ -3,6 +3,13 @@
 The export pipeline renders sequence frames, encodes them and writes the selected container.
 See [architecture](../../docs/architecture.md) for formats, settings, presets and queue behavior.
 
+## Raw DV25 export
+
+Choose DV25 (Raw DV) or use the CLI format dv-raw on Windows, macOS or Linux. The CLI
+also infers this format from .dv and .dif output paths. Choose PAL at 720×576 and
+25 fps, or NTSC at 720×480 and 30000/1001 fps. FilmCraft scales to the standard
+4:3 raster and writes optional stereo 16-bit PCM at 48 kHz in the DIF stream.
+
 ## MP4 upload compatibility (#3459)
 
 MP4 video exports finalize with the existing ISO BMFF muxer's fast-start layout: `ftyp`, then

@@ -27,6 +27,8 @@ mod pcm;
 mod pipeline;
 pub mod presets;
 mod raster;
+#[cfg(not(target_arch = "wasm32"))]
+mod raw_dv_out;
 pub mod settings;
 pub mod still;
 pub use audio_out::LoudnessReport;
