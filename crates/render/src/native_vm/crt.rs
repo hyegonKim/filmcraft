@@ -1,14 +1,22 @@
-//! Cross-OS C/C++ runtime (`VCRUNTIME140`, `ucrtbase`, `KERNEL32`, `libSystem`, `libm`,
-//! Photoshop `PLUGIN.dll`, Illustrator `SPBasic.dll`) and extensible host thunk dispatcher.
+//! Cross-OS C/C++ runtime (`VCRUNTIME140`, `MSVCP140`, `ucrtbase`, `KERNEL32`, `USER32`, `GDI32`,
+//! `ADVAPI32`, `OLE32`, `libSystem`, `libdl`, `libm`, Photoshop `PLUGIN.dll`, Illustrator
+//! `SPBasic.dll` & `AIFM.dll`, After Effects `PF.dll` & `U.dll`), companion DLL symbol resolver,
+//! and extensible host thunk dispatcher.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::aarch64::Arm64Cpu;
+use super::linker::normalize_lib_stem;
 use super::mem::PagedMemory;
 use super::x86_64::X64Cpu;
 use super::{GuestArch, GuestOs, ImportSymbol, Limits, PluginHostError, Result};
 
-/// Calling context passed to every host thunk (`CRT` or Adobe SDK suite callback).
+const SYNTHETIC_OS_MODULE_HANDLE: u64 = 0x0000_0001_FE00_0000;
+const PSEUDO_HWND: u64 = 0x0000_0000_0001_0010;
+const PSEUDO_HDC: u64 = 0x0000_0000_0002_0010;
+const PSEUDO_HEAP: u64 = 0x0000_0000_0003_0010;
+
+/// Calling context passed to every host thunk (`CRT` or Host SDK suite callback).
 pub struct ThunkCallCtx<'a> {
     pub arch: GuestArch,
     pub os: GuestOs,
@@ -33,7 +41,7 @@ impl ThunkCallCtx<'_> {
 }
 
 /// Return value of a host thunk: integer (`RAX`/`X0`), `f64` (`XMM0`/`D0`), `f32` (`XMM0`/`S0`),
-/// or a request for the VM to invoke a guest callback before finishing!
+/// or a structured control-flow action executed by [`GuestVm`].
 #[derive(Clone, Debug)]
 pub enum ThunkOutcome {
     Int(u64),
@@ -41,9 +49,11 @@ pub enum ThunkOutcome {
     Float32(f32),
     InitTerm { start: u64, end: u64, return_status: bool },
     PiThreadsDoAll { worker_fn: u64, handle: u64 },
+    DialogBox { dlg_proc: u64, init_param: u64 },
+    Abort(String),
 }
 
-/// Trait implemented by format-specific Adobe Host SDK runtimes (`.8bf`, `.prm`/`.aex`, `.aip`).
+/// Trait implemented by format-specific Host SDK runtimes (`.8bf`, `.8bi`, `.prm`/`.aex`, `.aip`, `.ofx`, `.clap`/`.vst3`, `.apln`/`.api`/`.arx`/`.xll`).
 pub trait HostCallbackHandler {
     fn invoke_host_thunk(&mut self, thunk_id: u32, ctx: &mut ThunkCallCtx<'_>, vm: &mut GuestVm) -> Result<ThunkOutcome>;
 }
@@ -66,9 +76,12 @@ struct PiThreadPool {
 enum ThunkBinding {
     Crt(String),
     HostCallback(u32),
+    GuestBridge(u64),
+    ConstOne,
 }
 
-/// Sandboxed dual-ISA (`x86_64` + `AArch64`) virtual machine with CRT + host callback dispatch.
+/// Sandboxed dual-ISA (`x86_64` + `AArch64`) virtual machine with multi-DLL companion resolution,
+/// CRT/OS shims, and host callback dispatch.
 pub struct GuestVm {
     pub arch: GuestArch,
     pub os: GuestOs,
@@ -82,6 +95,14 @@ pub struct GuestVm {
     next_tls_idx: u32,
     pi_threads: HashMap<u64, PiThreadPool>,
     next_pi_thread_id: u64,
+    host_buffers: HashMap<u64, u64>,
+    next_host_buf_id: u64,
+    companion_modules: HashMap<String, (u64, BTreeMap<String, u64>)>,
+    companion_by_base: HashMap<u64, BTreeMap<String, u64>>,
+    companion_flat_exports: HashMap<String, u64>,
+    feature_mgr_ptr: u64,
+    global_locale_ptr: u64,
+    last_win32_error: u32,
 }
 
 impl GuestVm {
@@ -99,6 +120,14 @@ impl GuestVm {
             next_tls_idx: 1,
             pi_threads: HashMap::new(),
             next_pi_thread_id: 0x5000_0001,
+            host_buffers: HashMap::new(),
+            next_host_buf_id: 0x6000_0001,
+            companion_modules: HashMap::new(),
+            companion_by_base: HashMap::new(),
+            companion_flat_exports: HashMap::new(),
+            feature_mgr_ptr: 0,
+            global_locale_ptr: 0,
+            last_win32_error: 0,
         }
     }
 
@@ -106,10 +135,70 @@ impl GuestVm {
         self.fuel_remaining = budget;
     }
 
+    /// Registers a relocated companion shared library (`.dll`/`.dylib`/`.so`) so static IAT/GOT/PLT
+    /// imports and dynamic `LoadLibrary`/`GetProcAddress`/`dlopen`/`dlsym` calls resolve to it.
+    pub fn register_companion_module(&mut self, module_name: &str, image_base: u64, exports: BTreeMap<String, u64>) {
+        if module_name != "__primary__" {
+            for (sym, &addr) in &exports {
+                self.companion_flat_exports.entry(sym.clone()).or_insert(addr);
+                let stripped = sym.strip_prefix('_').unwrap_or(sym);
+                if !stripped.is_empty() {
+                    self.companion_flat_exports.entry(stripped.to_string()).or_insert(addr);
+                }
+            }
+        }
+        let stem = normalize_lib_stem(module_name);
+        let raw_lower = module_name.rsplit(['/', '\\']).next().unwrap_or(module_name).trim().to_ascii_lowercase();
+        self.companion_by_base.insert(image_base, exports.clone());
+        if !raw_lower.is_empty() {
+            self.companion_modules.insert(raw_lower, (image_base, exports.clone()));
+        }
+        if !stem.is_empty() {
+            self.companion_modules.insert(stem, (image_base, exports));
+        }
+    }
+
+    fn resolve_companion_symbol(&self, library: &str, sym_name: &str) -> Option<u64> {
+        if sym_name.is_empty() {
+            return None;
+        }
+        let raw_lower = library.rsplit(['/', '\\']).next().unwrap_or(library).trim().to_ascii_lowercase();
+        let stem = normalize_lib_stem(library);
+        for key in [raw_lower.as_str(), stem.as_str()] {
+            if !key.is_empty()
+                && let Some((_, exports)) = self.companion_modules.get(key)
+            {
+                if let Some(&addr) = exports.get(sym_name) {
+                    return Some(addr);
+                }
+                let stripped = sym_name.strip_prefix('_').unwrap_or(sym_name);
+                if let Some(&addr) = exports.get(stripped) {
+                    return Some(addr);
+                }
+            }
+        }
+        self.companion_flat_exports.get(sym_name).copied().or_else(|| {
+            let stripped = sym_name.strip_prefix('_').unwrap_or(sym_name);
+            self.companion_flat_exports.get(stripped).copied()
+        })
+    }
+
     /// Registers a host callback thunk and returns its guest callable function pointer address.
     pub fn register_host_callback(&mut self, callback_id: u32) -> u64 {
         let idx = self.thunks.len() as u32;
         self.thunks.push(ThunkBinding::HostCallback(callback_id));
+        PagedMemory::thunk_addr(idx)
+    }
+
+    fn register_guest_bridge(&mut self, guest_fn_addr: u64) -> u64 {
+        let idx = self.thunks.len() as u32;
+        self.thunks.push(ThunkBinding::GuestBridge(guest_fn_addr));
+        PagedMemory::thunk_addr(idx)
+    }
+
+    fn register_const_one_thunk(&mut self) -> u64 {
+        let idx = self.thunks.len() as u32;
+        self.thunks.push(ThunkBinding::ConstOne);
         PagedMemory::thunk_addr(idx)
     }
 
@@ -125,10 +214,10 @@ impl GuestVm {
         PagedMemory::thunk_addr(idx)
     }
 
-    /// Binds all PE IAT or Mach-O GOT/stub entries in `imports` to sandboxed thunk addresses.
+    /// Binds all PE IAT, Mach-O GOT/stub, or ELF GOT/PLT entries in `imports` to companion DLL
+    /// exports first, falling back to sandboxed CRT/OS thunks.
     pub fn bind_imports(&mut self, imports: &[ImportSymbol]) -> Result<()> {
         for imp in imports {
-            // Data globals (`___stack_chk_guard`, `_fltused`, etc.) need valid readable data pointers.
             if matches!(imp.name.as_str(), "__stack_chk_guard" | "___stack_chk_guard" | "_fltused") {
                 let guard = self.mem.heap_alloc(16, true)?;
                 self.mem.write_u64(guard, 0x0000_0ACE_CAFE_BEEF)?;
@@ -136,12 +225,14 @@ impl GuestVm {
                 self.mem.write_u64(slot, guard)?;
                 continue;
             }
-            let thunk_ptr = self.register_crt_import(&imp.name);
+            let target_ptr = self.resolve_companion_symbol(&imp.library, &imp.name).unwrap_or_else(|| self.register_crt_import(&imp.name));
             if (imp.slot_addr & (1u64 << 62)) != 0 {
                 let stub_addr = imp.slot_addr & !(1u64 << 62);
-                self.write_direct_stub_branch(stub_addr, thunk_ptr)?;
+                let branch_target =
+                    if self.arch == GuestArch::AArch64 && ((target_ptr >> 16) & 0xFFFF) != 0 { self.register_guest_bridge(target_ptr) } else { target_ptr };
+                self.write_direct_stub_branch(stub_addr, branch_target)?;
             } else {
-                self.mem.write_u64(imp.slot_addr, thunk_ptr)?;
+                self.mem.write_u64(imp.slot_addr, target_ptr)?;
             }
         }
         Ok(())
@@ -150,11 +241,6 @@ impl GuestVm {
     fn write_direct_stub_branch(&mut self, stub_addr: u64, thunk_ptr: u64) -> Result<()> {
         match self.arch {
             GuestArch::AArch64 => {
-                // `LDR X16, #8; BR X16; .quad thunk_ptr` (16 bytes if stride allows, else MOVZ/MOVK + BR)
-                // For compact 12-byte Mach-O arm64 stubs (`THUNK_BASE = 0x7ff_0000_0000`):
-                // MOVZ X16, #(thunk & 0xFFFF)
-                // MOVK X16, #((thunk >> 32) & 0xFFFF), LSL #32
-                // BR X16
                 let lo16 = (thunk_ptr & 0xFFFF) as u32;
                 let hi16 = ((thunk_ptr >> 32) & 0xFFFF) as u32;
                 let movz = 0xD280_0010 | (lo16 << 5);
@@ -165,7 +251,6 @@ impl GuestVm {
                 self.mem.write_u32(stub_addr + 8, br_x16)?;
             }
             GuestArch::X86_64 => {
-                // `MOV RAX, imm64 (48 B8 ...); JMP RAX (FF E0)` = 12 bytes
                 let mut code = [0u8; 12];
                 code[0] = 0x48;
                 code[1] = 0xB8;
@@ -192,7 +277,6 @@ impl GuestVm {
             return Err(PluginHostError::Limit("guest call recursion depth exceeded".into()));
         }
         let depth = self.call_depth;
-        // Give each nested call its own 32 KiB stack frame slice so re-entrant callbacks never clobber caller stack!
         let sp_base = super::mem::STACK_TOP - (depth as u64) * 0x8000 - 0x100;
         self.call_depth += 1;
         let res = match self.arch {
@@ -209,11 +293,51 @@ impl GuestVm {
         res
     }
 
+    /// Invokes a guest function that takes floating-point arguments (`double f(double, ...)` for C++ `.xll` UDFs).
+    pub fn call_guest_f64(&mut self, fn_addr: u64, fargs: &[f64], handler: &mut dyn HostCallbackHandler) -> Result<f64> {
+        if self.call_depth >= self.limits.max_call_depth {
+            return Err(PluginHostError::Limit("guest call recursion depth exceeded".into()));
+        }
+        let depth = self.call_depth;
+        let sp_base = super::mem::STACK_TOP - (depth as u64) * 0x8000 - 0x100;
+        self.call_depth += 1;
+        let res = match self.arch {
+            GuestArch::X86_64 => {
+                let mut cpu = X64Cpu::new_call(self.os, fn_addr, sp_base, &[], &mut self.mem)?;
+                for (i, &v) in fargs.iter().take(4).enumerate() {
+                    cpu.xmm[i] = u128::from(v.to_bits());
+                    if self.os == GuestOs::Windows {
+                        // Win64 varargs/shadow convention also mirrors XMM0..3 in RCX/RDX/R8/R9.
+                        let reg_idx = [1usize, 2, 8, 9][i];
+                        cpu.gpr[reg_idx] = v.to_bits();
+                    }
+                }
+                let _ = cpu.run(self, handler)?;
+                Ok(f64::from_bits(cpu.xmm[0] as u64))
+            }
+            GuestArch::AArch64 => {
+                let mut cpu = Arm64Cpu::new_call(fn_addr, sp_base, &[], &mut self.mem)?;
+                for (i, &v) in fargs.iter().take(8).enumerate() {
+                    cpu.v[i] = u128::from(v.to_bits());
+                }
+                let _ = cpu.run(self, handler)?;
+                Ok(f64::from_bits(cpu.v[0] as u64))
+            }
+        };
+        self.call_depth -= 1;
+        res
+    }
+
     pub(crate) fn dispatch_thunk(&mut self, thunk_idx: u32, args: [u64; 8], fargs: [f64; 4], handler: &mut dyn HostCallbackHandler) -> Result<ThunkOutcome> {
         let binding = self.thunks.get(thunk_idx as usize).cloned().ok_or_else(|| PluginHostError::CpuTrap(format!("unregistered thunk index {thunk_idx}")))?;
         let outcome = match binding {
             ThunkBinding::HostCallback(cb_id) => self.invoke_host_thunk_bridge(cb_id, args, fargs, handler)?,
             ThunkBinding::Crt(name) => self.exec_crt_shim(&name, args, fargs)?,
+            ThunkBinding::GuestBridge(fn_addr) => {
+                let ret = self.call_guest(fn_addr, &args[..6], handler)?;
+                ThunkOutcome::Int(ret)
+            }
+            ThunkBinding::ConstOne => ThunkOutcome::Int(1),
         };
         match outcome {
             ThunkOutcome::InitTerm { start, end, return_status } => {
@@ -241,6 +365,15 @@ impl GuestVm {
                 }
                 Ok(ThunkOutcome::Int(1))
             }
+            ThunkOutcome::DialogBox { dlg_proc, init_param } => {
+                if dlg_proc != 0 {
+                    // WM_INITDIALOG (0x0110), then WM_COMMAND (0x0111) with IDOK (1)
+                    let _ = self.call_guest(dlg_proc, &[PSEUDO_HWND, 0x0110, 0, init_param], handler)?;
+                    let _ = self.call_guest(dlg_proc, &[PSEUDO_HWND, 0x0111, 1, 0], handler)?;
+                }
+                Ok(ThunkOutcome::Int(1))
+            }
+            ThunkOutcome::Abort(reason) => Err(PluginHostError::CpuTrap(reason)),
             other => Ok(other),
         }
     }
@@ -254,13 +387,94 @@ impl GuestVm {
         res
     }
 
+    fn read_wide_string(&self, addr: u64, max_chars: usize) -> Result<String> {
+        if addr == 0 {
+            return Ok(String::new());
+        }
+        let mut units = Vec::new();
+        for i in 0..max_chars {
+            let u = self.mem.read_u16(addr + (i as u64) * 2)?;
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+        }
+        Ok(String::from_utf16_lossy(&units))
+    }
+
+    fn resolve_module_handle(&self, mod_name: &str) -> u64 {
+        let trimmed = mod_name.trim();
+        if trimmed.is_empty() {
+            return self.companion_modules.get("__primary__").map_or(SYNTHETIC_OS_MODULE_HANDLE, |(b, _)| *b);
+        }
+        let raw_lower = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).to_ascii_lowercase();
+        if let Some((base, _)) = self.companion_modules.get(&raw_lower) {
+            return *base;
+        }
+        let stem = normalize_lib_stem(trimmed);
+        if let Some((base, _)) = self.companion_modules.get(&stem) {
+            return *base;
+        }
+        SYNTHETIC_OS_MODULE_HANDLE
+    }
+
+    fn resolve_proc_address(&mut self, hmod: u64, proc_arg: u64) -> Result<u64> {
+        if proc_arg == 0 {
+            return Ok(0);
+        }
+        // Win32 MAKEINTRESOURCE / ordinal < 0x10000
+        let sym = if proc_arg < 0x1_0000 { format!("#{proc_arg}") } else { self.mem.read_cstring(proc_arg, 512)? };
+        if sym.is_empty() {
+            return Ok(0);
+        }
+        if let Some(exports) = self.companion_by_base.get(&hmod) {
+            if let Some(&addr) = exports.get(&sym) {
+                return Ok(addr);
+            }
+            let stripped = sym.strip_prefix('_').unwrap_or(&sym);
+            if let Some(&addr) = exports.get(stripped) {
+                return Ok(addr);
+            }
+        }
+        if let Some(&addr) = self.companion_flat_exports.get(&sym) {
+            return Ok(addr);
+        }
+        Ok(self.register_crt_import(&sym))
+    }
+
+    fn ensure_feature_manager(&mut self) -> Result<u64> {
+        if self.feature_mgr_ptr != 0 {
+            return Ok(self.feature_mgr_ptr);
+        }
+        let one_fn = self.register_const_one_thunk();
+        let vtbl = self.mem.heap_alloc(32 * 8, true)?;
+        for i in 0..32u64 {
+            self.mem.write_u64(vtbl + i * 8, one_fn)?;
+        }
+        let obj = self.mem.heap_alloc(32, true)?;
+        self.mem.write_u64(obj, vtbl)?;
+        self.feature_mgr_ptr = obj;
+        Ok(obj)
+    }
+
+    fn ensure_global_locale(&mut self) -> Result<u64> {
+        if self.global_locale_ptr != 0 {
+            return Ok(self.global_locale_ptr);
+        }
+        let loc = self.mem.heap_alloc(128, true)?;
+        self.global_locale_ptr = loc;
+        Ok(loc)
+    }
+
     fn exec_crt_shim(&mut self, name: &str, args: [u64; 8], fargs: [f64; 4]) -> Result<ThunkOutcome> {
         if let Some(m) = exec_math_shim(name, fargs) {
             return Ok(m);
         }
         match name {
             // Standard C/C++ heap & memory
-            "malloc" | "??2@YAPEAX_K@Z" | "_Znwm" | "_Znam" | "SPAllocate" => Ok(ThunkOutcome::Int(self.mem.heap_alloc(args[0] as usize, false)?)),
+            "malloc" | "??2@YAPEAX_K@Z" | "??_U@YAPEAX_K@Z" | "_Znwm" | "_Znam" | "SPAllocate" => {
+                Ok(ThunkOutcome::Int(self.mem.heap_alloc(args[0] as usize, false)?))
+            }
             "calloc" => {
                 let total = (args[0] as usize).saturating_mul(args[1] as usize);
                 Ok(ThunkOutcome::Int(self.mem.heap_alloc(total, true)?))
@@ -276,10 +490,10 @@ impl GuestVm {
                 }
                 Ok(ThunkOutcome::Int(0))
             }
-            "aligned_alloc" | "memalign" => {
-                let align = (args[0] as usize).max(16);
-                let sz = (args[1] as usize).saturating_add(align);
-                let raw = self.mem.heap_alloc(sz, false)?;
+            "aligned_alloc" | "memalign" | "_aligned_malloc" => {
+                let (sz, align) =
+                    if name == "_aligned_malloc" { (args[0] as usize, (args[1] as usize).max(16)) } else { (args[1] as usize, (args[0] as usize).max(16)) };
+                let raw = self.mem.heap_alloc(sz.saturating_add(align), false)?;
                 let aligned = (raw.saturating_add((align - 1) as u64)) & !((align as u64) - 1);
                 Ok(ThunkOutcome::Int(aligned))
             }
@@ -299,10 +513,94 @@ impl GuestVm {
                 }
                 Ok(ThunkOutcome::Int(0))
             }
-            "free" | "??3@YAXPEAX@Z" | "??3@YAXPEAX_K@Z" | "_ZdlPv" | "_ZdaPv" | "PrDisposePtr" => {
+            "free" | "_aligned_free" | "??3@YAXPEAX@Z" | "??3@YAXPEAX_K@Z" | "??_V@YAXPEAX@Z" | "??_V@YAXPEAX_K@Z" | "_ZdlPv" | "_ZdaPv" | "PrDisposePtr"
+            | "CoTaskMemFree" => {
                 self.mem.heap_free(args[0]);
                 Ok(ThunkOutcome::Int(0))
             }
+            "CoTaskMemAlloc" => Ok(ThunkOutcome::Int(self.mem.heap_alloc(args[0] as usize, true)?)),
+            "CoTaskMemRealloc" => Ok(ThunkOutcome::Int(self.mem.heap_realloc(args[0], args[1] as usize)?)),
+            "VirtualAlloc" => {
+                let sz = (args[1] as usize).max(4096);
+                Ok(ThunkOutcome::Int(self.mem.heap_alloc(sz, true)?))
+            }
+            "VirtualFree" => {
+                self.mem.heap_free(args[0]);
+                Ok(ThunkOutcome::Int(1))
+            }
+            "GetProcessHeap" => Ok(ThunkOutcome::Int(PSEUDO_HEAP)),
+            "HeapAlloc" => {
+                let zeroed = (args[1] & 0x08) != 0; // HEAP_ZERO_MEMORY
+                Ok(ThunkOutcome::Int(self.mem.heap_alloc(args[2] as usize, zeroed)?))
+            }
+            "HeapReAlloc" => Ok(ThunkOutcome::Int(self.mem.heap_realloc(args[2], args[3] as usize)?)),
+            "HeapFree" => {
+                self.mem.heap_free(args[2]);
+                Ok(ThunkOutcome::Int(1))
+            }
+            "HeapSize" => Ok(ThunkOutcome::Int(self.mem.ptr_size(args[2]) as u64)),
+            "GlobalAlloc" | "LocalAlloc" => {
+                let zeroed = (args[0] & 0x0040) != 0;
+                Ok(ThunkOutcome::Int(self.mem.heap_alloc(args[1] as usize, zeroed)?))
+            }
+            "GlobalLock" | "LocalLock" => Ok(ThunkOutcome::Int(args[0])),
+            "GlobalUnlock" | "LocalUnlock" => Ok(ThunkOutcome::Int(1)),
+            "GlobalFree" | "LocalFree" => {
+                self.mem.heap_free(args[0]);
+                Ok(ThunkOutcome::Int(0))
+            }
+            // Dynamic linker APIs (Win32 LoadLibrary/GetProcAddress & POSIX dlopen/dlsym)
+            "LoadLibraryA" | "LoadLibraryExA" | "GetModuleHandleA" | "dlopen" => {
+                let mod_name = if args[0] == 0 { String::new() } else { self.mem.read_cstring(args[0], 512)? };
+                Ok(ThunkOutcome::Int(self.resolve_module_handle(&mod_name)))
+            }
+            "LoadLibraryW" | "LoadLibraryExW" | "GetModuleHandleW" => {
+                let mod_name = self.read_wide_string(args[0], 512)?;
+                Ok(ThunkOutcome::Int(self.resolve_module_handle(&mod_name)))
+            }
+            "GetModuleHandleExA" => {
+                let mod_name = if args[1] == 0 { String::new() } else { self.mem.read_cstring(args[1], 512)? };
+                let h = self.resolve_module_handle(&mod_name);
+                if args[2] != 0 {
+                    self.mem.write_u64(args[2], h)?;
+                }
+                Ok(ThunkOutcome::Int(1))
+            }
+            "GetModuleHandleExW" => {
+                let mod_name = self.read_wide_string(args[1], 512)?;
+                let h = self.resolve_module_handle(&mod_name);
+                if args[2] != 0 {
+                    self.mem.write_u64(args[2], h)?;
+                }
+                Ok(ThunkOutcome::Int(1))
+            }
+            "GetProcAddress" | "dlsym" => Ok(ThunkOutcome::Int(self.resolve_proc_address(args[0], args[1])?)),
+            "FreeLibrary" => Ok(ThunkOutcome::Int(1)),
+            "dlclose" => Ok(ThunkOutcome::Int(0)),
+            "GetModuleFileNameA" => {
+                if args[1] != 0 && args[2] > 0 {
+                    let s = b"C:\\ArtCraft\\PlugIns\\plugin.dll\0";
+                    let n = s.len().min(args[2] as usize);
+                    self.mem.write_bytes(args[1], &s[..n])?;
+                    self.mem.write_u8(args[1] + (n - 1) as u64, 0)?;
+                    return Ok(ThunkOutcome::Int((n - 1) as u64));
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
+            "GetModuleFileNameW" => {
+                if args[1] != 0 && args[2] > 0 {
+                    let units: Vec<u16> = "C:\\ArtCraft\\PlugIns\\plugin.dll".encode_utf16().collect();
+                    let cap = (args[2] as usize).saturating_sub(1);
+                    let n = units.len().min(cap);
+                    for (i, &u) in units[..n].iter().enumerate() {
+                        self.mem.write_u16(args[1] + (i as u64) * 2, u)?;
+                    }
+                    self.mem.write_u16(args[1] + (n as u64) * 2, 0)?;
+                    return Ok(ThunkOutcome::Int(n as u64));
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
+            // Memory & string operations
             "memcpy" | "memmove" | "__memcpy_chk" | "__memmove_chk" => {
                 let len = (args[2] as usize).min(64 << 20);
                 if len > 0 && args[0] != args[1] {
@@ -326,6 +624,10 @@ impl GuestVm {
             "strlen" => {
                 let s = self.mem.read_cstring(args[0], 65536)?;
                 Ok(ThunkOutcome::Int(s.len() as u64))
+            }
+            "wcslen" => {
+                let s = self.read_wide_string(args[0], 65536)?;
+                Ok(ThunkOutcome::Int(s.encode_utf16().count() as u64))
             }
             "strcmp" => {
                 let a = self.mem.read_cstring(args[0], 4096)?;
@@ -377,6 +679,58 @@ impl GuestVm {
                 }
                 Ok(ThunkOutcome::Int(0))
             }
+            "MultiByteToWideChar" => {
+                // MultiByteToWideChar(CodePage, dwFlags, lpMultiByteStr, cbMultiByte, lpWideCharStr, cchWideChar)
+                if args[2] == 0 {
+                    return Ok(ThunkOutcome::Int(0));
+                }
+                let src = if (args[3] as i32) < 0 {
+                    let s = self.mem.read_cstring(args[2], 65536)?;
+                    let mut u: Vec<u16> = s.encode_utf16().collect();
+                    u.push(0);
+                    u
+                } else {
+                    let b = self.mem.read_vec(args[2], (args[3] as usize).min(65536))?;
+                    String::from_utf8_lossy(&b).encode_utf16().collect()
+                };
+                let out_cap = args[5] as usize;
+                if args[4] != 0 && out_cap > 0 {
+                    let n = src.len().min(out_cap);
+                    for (i, &u) in src[..n].iter().enumerate() {
+                        self.mem.write_u16(args[4] + (i as u64) * 2, u)?;
+                    }
+                    Ok(ThunkOutcome::Int(n as u64))
+                } else {
+                    Ok(ThunkOutcome::Int(src.len() as u64))
+                }
+            }
+            "WideCharToMultiByte" => {
+                // WideCharToMultiByte(CodePage, dwFlags, lpWideCharStr, cchWideChar, lpMultiByteStr, cbMultiByte, ...)
+                if args[2] == 0 {
+                    return Ok(ThunkOutcome::Int(0));
+                }
+                let utf8 = if (args[3] as i32) < 0 {
+                    let mut s = self.read_wide_string(args[2], 65536)?.into_bytes();
+                    s.push(0);
+                    s
+                } else {
+                    let count = (args[3] as usize).min(65536);
+                    let mut units = Vec::with_capacity(count);
+                    for i in 0..count {
+                        units.push(self.mem.read_u16(args[2] + (i as u64) * 2)?);
+                    }
+                    String::from_utf16_lossy(&units).into_bytes()
+                };
+                // On Win64 args[4] = lpMultiByteStr, args[5] = cbMultiByte (extracted by x86_64 stack args)
+                let out_cap = args[5] as usize;
+                if args[4] != 0 && out_cap > 0 {
+                    let n = utf8.len().min(out_cap);
+                    self.mem.write_bytes(args[4], &utf8[..n])?;
+                    Ok(ThunkOutcome::Int(n as u64))
+                } else {
+                    Ok(ThunkOutcome::Int(utf8.len() as u64))
+                }
+            }
             "_Init_thread_header" => {
                 if args[0] != 0 && self.mem.read_i32(args[0]).unwrap_or(0) == 0 {
                     self.mem.write_i32(args[0], -1)?;
@@ -395,6 +749,29 @@ impl GuestVm {
                 }
                 Ok(ThunkOutcome::Int(0))
             }
+            _ => self.exec_adobe_and_os_shim(name, args, fargs),
+        }
+    }
+
+    fn exec_adobe_and_os_shim(&mut self, name: &str, args: [u64; 8], fargs: [f64; 4]) -> Result<ThunkOutcome> {
+        match name {
+            // MSVCP140 C++ standard library shims
+            "??0_Lockit@std@@QEAA@H@Z" | "??0_Lockit@std@@QEAA@XZ" => Ok(ThunkOutcome::Int(args[0])),
+            "??1_Lockit@std@@QEAA@XZ" => Ok(ThunkOutcome::Int(0)),
+            "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ" => Ok(ThunkOutcome::Int(self.ensure_global_locale()?)),
+            "?good@ios_base@std@@QEBA_NXZ" => Ok(ThunkOutcome::Int(1)),
+            "?flags@ios_base@std@@QEBAHXZ" => Ok(ThunkOutcome::Int(0x0201)),
+            "?width@ios_base@std@@QEBA_JXZ" | "?width@ios_base@std@@QEAA_J_J@Z" => Ok(ThunkOutcome::Int(0)),
+            "_CxxThrowException"
+            | "__cxa_throw"
+            | "?_Xlength_error@std@@YAXPEBD@Z"
+            | "?_Xout_of_range@std@@YAXPEBD@Z"
+            | "?_Xbad_alloc@std@@YAXXZ"
+            | "?_Xbad_function_call@std@@YAXXZ"
+            | "?_Throw_Cpp_error@std@@YAXH@Z"
+            | "abort"
+            | "_invoke_watson"
+            | "__fastfail" => Ok(ThunkOutcome::Abort(format!("guest C++ runtime abort/exception via `{name}`"))),
             // Photoshop PLUGIN.dll exports
             "NewPtr" | "NewPtrClear" => {
                 let zeroed = name == "NewPtrClear";
@@ -423,6 +800,40 @@ impl GuestVm {
                 self.mem.unlock_handle(args[0]);
                 Ok(ThunkOutcome::Int(0))
             }
+            "WarnHostAdvanceStateAvailable" | "WarnHostBufferProcsAvailable" | "HostAdvanceStateAvailable" | "HostBufferProcsAvailable" => {
+                Ok(ThunkOutcome::Int(1))
+            }
+            "FixRatio" => {
+                let numer = i64::from(args[0] as i16);
+                let denom = i64::from(args[1] as i16);
+                let res = if denom == 0 { 0i32 } else { ((numer << 16) / denom) as i32 };
+                Ok(ThunkOutcome::Int(res as i64 as u64))
+            }
+            "HostAllocateBuffer" => {
+                // OSErr HostAllocateBuffer(BufferProcs* procs, const int32 inSize, BufferID* outBufferID)
+                let (size, out_ptr) = if args[2] != 0 { (args[1] as usize, args[2]) } else { (args[0] as usize, args[1]) };
+                let data_ptr = self.mem.heap_alloc(size.max(16), true)?;
+                let id = self.next_host_buf_id;
+                self.next_host_buf_id += 1;
+                self.host_buffers.insert(id, data_ptr);
+                if out_ptr != 0 {
+                    self.mem.write_u64(out_ptr, id)?;
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
+            "HostLockBuffer" => {
+                // Ptr HostLockBuffer(BufferProcs* procs, const BufferID inBufferID, Boolean inMoveHigh)
+                let id = if self.host_buffers.contains_key(&args[1]) { args[1] } else { args[0] };
+                let ptr = self.host_buffers.get(&id).copied().unwrap_or(id);
+                Ok(ThunkOutcome::Int(ptr))
+            }
+            "HostUnlockBuffer" | "HostFreeBuffer" => {
+                if name == "HostFreeBuffer" {
+                    let id = if self.host_buffers.contains_key(&args[1]) { args[1] } else { args[0] };
+                    self.host_buffers.remove(&id);
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
             "PIThreadsInitWithThreadCount" => {
                 let param_size = (args[0] as usize).clamp(8, 4096);
                 let num_threads = 1u16;
@@ -445,7 +856,6 @@ impl GuestVm {
                 }
             }
             "PIThreadsDoAll" => {
-                // `PIThreadsDoAll(int32 flags, PIThreadsHandle handle, PIThreadsProcPtr worker_fn)`
                 let worker_fn = if args[2] != 0 { args[2] } else { args[0] };
                 Ok(ThunkOutcome::PiThreadsDoAll { worker_fn, handle: args[1] })
             }
@@ -453,15 +863,15 @@ impl GuestVm {
                 self.pi_threads.remove(&args[0]);
                 Ok(ThunkOutcome::Int(1))
             }
-            // Illustrator SPBasic.dll exports
-            "?SPBasicAllocateBlock@ai@@YAH_KPEAPEAX@Z" => {
+            // Illustrator SPBasic.dll & AIFM.dll exports
+            "?SPBasicAllocateBlock@ai@@YAH_KPEAPEAX@Z" | "?SPSubAllocateBlock@ai@@YAH_KPEAPEAX@Z" => {
                 let ptr = self.mem.heap_alloc(args[0] as usize, true)?;
                 if args[1] != 0 {
                     self.mem.write_u64(args[1], ptr)?;
                 }
                 Ok(ThunkOutcome::Int(0))
             }
-            "?SPBasicFreeBlock@ai@@YAHPEAX@Z" => {
+            "?SPBasicFreeBlock@ai@@YAHPEAX@Z" | "?SPSubFreeBlock@ai@@YAHPEAX@Z" => {
                 self.mem.heap_free(args[0]);
                 Ok(ThunkOutcome::Int(0))
             }
@@ -472,7 +882,101 @@ impl GuestVm {
                 }
                 Ok(ThunkOutcome::Int(0))
             }
-            // Win32 / UCRT initialization & threading shims
+            "?GetFeatureManager@ai@@YAPEAVIFeatureManager@1@XZ" => Ok(ThunkOutcome::Int(self.ensure_feature_manager()?)),
+            // After Effects PF.dll & U.dll exports
+            "PF_GetEffectWorldDepth" => {
+                let depth = if args[0] != 0 {
+                    let flags = self.mem.read_u32(args[0] + 4).unwrap_or(0);
+                    if (flags & (1 << 25)) != 0 {
+                        32u64
+                    } else if (flags & (1 << 24)) != 0 {
+                        16u64
+                    } else {
+                        8u64
+                    }
+                } else {
+                    8u64
+                };
+                Ok(ThunkOutcome::Int(depth))
+            }
+            "U_CopyString" => {
+                if args[0] != 0 && args[1] != 0 {
+                    let max_len = (args[2] as usize).clamp(1, 4096);
+                    let s = self.mem.read_cstring(args[0], max_len.saturating_sub(1))?;
+                    let n = s.len().min(max_len.saturating_sub(1));
+                    self.mem.write_bytes(args[1], &s.as_bytes()[..n])?;
+                    self.mem.write_u8(args[1] + n as u64, 0)?;
+                }
+                Ok(ThunkOutcome::Int(args[1]))
+            }
+            "U_LongSwap" => Ok(ThunkOutcome::Int(u64::from((args[0] as u32).swap_bytes()))),
+            "M_RoundDouble" => Ok(ThunkOutcome::Int(fargs[0].round() as i32 as i64 as u64)),
+            _ => self.exec_win32_os_shim(name, args),
+        }
+    }
+
+    fn exec_win32_os_shim(&mut self, name: &str, args: [u64; 8]) -> Result<ThunkOutcome> {
+        match name {
+            // Win32 USER32 / GDI32 / ADVAPI32 / OLE32 headless runtime shims
+            "GetActiveWindow" | "GetDesktopWindow" | "GetForegroundWindow" | "GetParent" | "GetDlgItem" => Ok(ThunkOutcome::Int(PSEUDO_HWND)),
+            "GetDC" | "GetWindowDC" | "CreateCompatibleDC" => Ok(ThunkOutcome::Int(PSEUDO_HDC)),
+            "ReleaseDC" | "DeleteDC" | "DeleteObject" | "SelectObject" | "SaveDC" | "RestoreDC" | "ShowWindow" | "UpdateWindow" | "EndDialog"
+            | "DestroyWindow" | "MessageBeep" => Ok(ThunkOutcome::Int(1)),
+            "MessageBoxA" | "MessageBoxW" | "MessageBoxExA" | "MessageBoxExW" => Ok(ThunkOutcome::Int(1)), // IDOK
+            "DialogBoxParamA" | "DialogBoxParamW" | "DialogBoxIndirectParamA" | "DialogBoxIndirectParamW" => {
+                // DialogBoxParam(hInstance, lpTemplate, hWndParent, lpDialogFunc, dwInitParam)
+                Ok(ThunkOutcome::DialogBox { dlg_proc: args[3], init_param: args[4] })
+            }
+            "GetDeviceCaps" => {
+                let val = match args[1] as i32 {
+                    8 => 1920,     // HORZRES
+                    10 => 1080,    // VERTRES
+                    12 => 32,      // BITSPIXEL
+                    14 => 1,       // PLANES
+                    88 | 90 => 96, // LOGPIXELSX / LOGPIXELSY
+                    _ => 1,
+                };
+                Ok(ThunkOutcome::Int(val as u64))
+            }
+            "GetClientRect" | "GetWindowRect" => {
+                if args[1] != 0 {
+                    self.mem.write_i32(args[1], 0)?;
+                    self.mem.write_i32(args[1] + 4, 0)?;
+                    self.mem.write_i32(args[1] + 8, 1920)?;
+                    self.mem.write_i32(args[1] + 12, 1080)?;
+                }
+                Ok(ThunkOutcome::Int(1))
+            }
+            "GetCursorPos" => {
+                if args[0] != 0 {
+                    self.mem.write_i32(args[0], 0)?;
+                    self.mem.write_i32(args[0] + 4, 0)?;
+                }
+                Ok(ThunkOutcome::Int(1))
+            }
+            "GetMonitorInfoA" | "GetMonitorInfoW" => {
+                if args[1] != 0 {
+                    // MONITORINFO: cbSize (4), rcMonitor (16), rcWork (16), dwFlags (4)
+                    self.mem.write_i32(args[1] + 4, 0)?;
+                    self.mem.write_i32(args[1] + 8, 0)?;
+                    self.mem.write_i32(args[1] + 12, 1920)?;
+                    self.mem.write_i32(args[1] + 16, 1080)?;
+                    self.mem.write_i32(args[1] + 20, 0)?;
+                    self.mem.write_i32(args[1] + 24, 0)?;
+                    self.mem.write_i32(args[1] + 28, 1920)?;
+                    self.mem.write_i32(args[1] + 32, 1080)?;
+                    self.mem.write_u32(args[1] + 36, 1)?; // MONITORINFOF_PRIMARY
+                }
+                Ok(ThunkOutcome::Int(1))
+            }
+            // Win32 Registry APIs MUST return ERROR_FILE_NOT_FOUND (2) rather than 0 (ERROR_SUCCESS)!
+            "RegOpenKeyA" | "RegOpenKeyW" | "RegOpenKeyExA" | "RegOpenKeyExW" | "RegQueryValueA" | "RegQueryValueW" | "RegQueryValueExA"
+            | "RegQueryValueExW" | "RegGetValueA" | "RegGetValueW" | "RegEnumKeyExA" | "RegEnumKeyExW" | "RegEnumValueA" | "RegEnumValueW" => {
+                Ok(ThunkOutcome::Int(2))
+            }
+            "RegCreateKeyExA" | "RegCreateKeyExW" | "RegSetValueExA" | "RegSetValueExW" | "RegCloseKey" | "RegDeleteKeyA" | "RegDeleteKeyW"
+            | "RegDeleteValueA" | "RegDeleteValueW" => Ok(ThunkOutcome::Int(0)),
+            // Win32 / UCRT initialization, system info & threading shims
             "_initterm" => Ok(ThunkOutcome::InitTerm { start: args[0], end: args[1], return_status: false }),
             "_initterm_e" => Ok(ThunkOutcome::InitTerm { start: args[0], end: args[1], return_status: true }),
             "InitializeSListHead" => {
@@ -481,17 +985,34 @@ impl GuestVm {
                 }
                 Ok(ThunkOutcome::Int(0))
             }
-            "DisableThreadLibraryCalls" => Ok(ThunkOutcome::Int(1)),
+            "GetSystemInfo" | "GetNativeSystemInfo" => {
+                if args[0] != 0 {
+                    self.mem.zero_fill(args[0], 48)?;
+                    self.mem.write_u16(args[0], 9)?; // PROCESSOR_ARCHITECTURE_AMD64
+                    self.mem.write_u32(args[0] + 4, 4096)?; // dwPageSize
+                    self.mem.write_u64(args[0] + 8, 0x0001_0000)?; // lpMinimumApplicationAddress
+                    self.mem.write_u64(args[0] + 16, 0x0000_7FFF_FFFE_FFFF)?; // lpMaximumApplicationAddress
+                    self.mem.write_u64(args[0] + 24, 0xFF)?; // dwActiveProcessorMask
+                    self.mem.write_u32(args[0] + 32, 8)?; // dwNumberOfProcessors
+                    self.mem.write_u32(args[0] + 40, 65536)?; // dwAllocationGranularity
+                }
+                Ok(ThunkOutcome::Int(0))
+            }
+            "DisableThreadLibraryCalls" | "InitializeCriticalSectionAndSpinCount" | "InitializeCriticalSectionEx" | "TryEnterCriticalSection" => {
+                Ok(ThunkOutcome::Int(1))
+            }
             "IsProcessorFeaturePresent" => {
-                // Report SSE/SSE2/SSE3/COMPARE_EXCHANGE128/FASTFAIL present; AVX-512 absent
                 let feat = args[0] as u32;
                 let ok = matches!(feat, 6 | 10 | 13 | 14 | 17 | 23);
                 Ok(ThunkOutcome::Int(u64::from(ok)))
             }
             "IsDebuggerPresent" => Ok(ThunkOutcome::Int(0)),
+            "GetCurrentProcess" => Ok(ThunkOutcome::Int(u64::MAX)),
+            "GetCurrentThread" => Ok(ThunkOutcome::Int(u64::MAX - 1)),
             "GetCurrentProcessId" => Ok(ThunkOutcome::Int(1000)),
             "GetCurrentThreadId" => Ok(ThunkOutcome::Int(1001)),
-            "GetSystemTimeAsFileTime" => {
+            "GetTickCount" | "GetTickCount64" => Ok(ThunkOutcome::Int(100_000)),
+            "GetSystemTimeAsFileTime" | "GetSystemTimePreciseAsFileTime" => {
                 if args[0] != 0 {
                     self.mem.write_u64(args[0], 133_500_000_000_000_000)?;
                 }
@@ -527,7 +1048,11 @@ impl GuestVm {
                 self.tls_values.remove(&(args[0] as u32));
                 Ok(ThunkOutcome::Int(1))
             }
-            // Safe benign runtime/atexit/lock stubs
+            "GetLastError" => Ok(ThunkOutcome::Int(u64::from(self.last_win32_error))),
+            "SetLastError" => {
+                self.last_win32_error = args[0] as u32;
+                Ok(ThunkOutcome::Int(0))
+            }
             "_initialize_onexit_table"
             | "_register_onexit_function"
             | "_execute_onexit_table"
@@ -539,22 +1064,32 @@ impl GuestVm {
             | "__cxa_atexit"
             | "_Mtx_lock"
             | "_Mtx_unlock"
+            | "_Mtx_init_in_situ"
+            | "_Mtx_destroy_in_situ"
             | "AcquireSRWLockExclusive"
             | "ReleaseSRWLockExclusive"
+            | "AcquireSRWLockShared"
+            | "ReleaseSRWLockShared"
             | "EnterCriticalSection"
             | "LeaveCriticalSection"
             | "InitializeCriticalSection"
-            | "InitializeCriticalSectionAndSpinCount"
             | "DeleteCriticalSection"
-            | "SetUnhandledExceptionFilter"
-            | "GetLastError"
-            | "SetLastError" => Ok(ThunkOutcome::Int(0)),
+            | "CoInitialize"
+            | "CoInitializeEx"
+            | "CoUninitialize"
+            | "OleInitialize"
+            | "OleUninitialize"
+            | "SetUnhandledExceptionFilter" => Ok(ThunkOutcome::Int(0)),
             _ => Ok(ThunkOutcome::Int(0)),
         }
     }
 }
 
 fn normalize_symbol(sym: &str) -> String {
+    // Preserve MSVC C++ mangled names (`?foo@bar@@...` and `??0_Lockit@...`), which legitimately contain `@`!
+    if sym.starts_with('?') {
+        return sym.to_string();
+    }
     let base = sym.split('@').next().unwrap_or(sym);
     if let Some(rest) = base.strip_prefix("__Z") {
         return format!("_Z{rest}");
@@ -563,13 +1098,14 @@ fn normalize_symbol(sym: &str) -> String {
         return format!("__{rest}");
     }
     if base.starts_with("__")
-        || base.starts_with("??")
-        || base.starts_with('?')
         || base.starts_with("_init")
         || base.starts_with("_Init_")
+        || base.starts_with("_aligned_")
         || base.starts_with("_cexit")
         || base.starts_with("_Z")
         || base.starts_with("_Mtx")
+        || base.starts_with("_Cxx")
+        || base.starts_with("_invoke_")
     {
         return base.to_string();
     }

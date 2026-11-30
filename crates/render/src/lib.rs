@@ -50,7 +50,7 @@ use filmcraft_time::{Tick, TimeDisplay, format_time};
 
 pub use blend::Blend;
 pub use image::Image;
-pub use native_adobe::{NativeAdobePluginSummary, inspect_native_adobe_plugin};
+pub use native_adobe::{AudioDllSummary, NativeAdobePluginSummary, inspect_native_adobe_plugin, inspect_native_audio_dll, process_native_audio_dll};
 
 /// Resolves project items to media sources (the engine owns the media pool).
 pub trait SourceProvider: Sync {

@@ -94,6 +94,11 @@ struct IndirectSection {
 
 /// Loads a 64-bit Mach-O or Universal Fat binary (`.plugin`, `.bundle`, `.aex`, `.prm`, `.aip`).
 pub fn load_macho64<'a>(raw_bytes: &'a [u8], mem: &mut PagedMemory) -> Result<(LoadedImageInfo, Vec<&'a [u8]>)> {
+    load_macho64_at(raw_bytes, mem, None)
+}
+
+/// Loads a 64-bit Mach-O or Universal Fat binary, optionally relocating it to `base_override`.
+pub fn load_macho64_at<'a>(raw_bytes: &'a [u8], mem: &mut PagedMemory, base_override: Option<u64>) -> Result<(LoadedImageInfo, Vec<&'a [u8]>)> {
     let bytes = select_macho_slice(raw_bytes)?;
     if bytes.len() < 32 || u32_le(bytes, 0)? != MH_MAGIC_64 {
         return Err(PluginHostError::InvalidBinary("not a 64-bit Mach-O binary".into()));
@@ -163,18 +168,20 @@ pub fn load_macho64<'a>(raw_bytes: &'a [u8], mem: &mut PagedMemory) -> Result<(L
         cmd_off += cmdsize;
     }
 
-    let slide = if min_vmaddr == u64::MAX {
+    let slide = if let Some(forced) = base_override {
+        if min_vmaddr == u64::MAX { forced } else { forced.wrapping_sub(min_vmaddr) }
+    } else if min_vmaddr == u64::MAX {
         DEFAULT_IMAGE_BASE
     } else if min_vmaddr < 0x0001_0000_0000 {
         DEFAULT_IMAGE_BASE - min_vmaddr
     } else {
         0
     };
-    let image_base = if min_vmaddr == u64::MAX { DEFAULT_IMAGE_BASE } else { min_vmaddr + slide };
+    let image_base = if min_vmaddr == u64::MAX { base_override.unwrap_or(DEFAULT_IMAGE_BASE) } else { min_vmaddr.wrapping_add(slide) };
 
     let mut seg_bases = Vec::new();
     for &(vmaddr, vmsize, fileoff, filesize) in &segments {
-        let addr = vmaddr + slide;
+        let addr = vmaddr.wrapping_add(slide);
         seg_bases.push(addr);
         mem.zero_fill(addr, vmsize as usize)?;
         let copy_len = filesize.min(vmsize as usize);
@@ -263,8 +270,8 @@ fn parse_symtab(
         let clean_name = raw_name.strip_prefix('_').unwrap_or(&raw_name).to_string();
         sym_names.push(clean_name.clone());
         if (n_type & N_EXT) != 0 && (n_type & N_TYPE) == N_SECT && n_value != 0 && !clean_name.is_empty() {
-            exports.insert(clean_name, n_value + slide);
-            exports.insert(raw_name, n_value + slide);
+            exports.insert(clean_name, n_value.wrapping_add(slide));
+            exports.insert(raw_name, n_value.wrapping_add(slide));
         } else if (n_type & N_TYPE) == N_UNDF {
             // external undefined symbol stays in sym_names for indirect stub lookup
         }
@@ -296,7 +303,7 @@ fn collect_indirect_imports(
             }
             let sym_idx = u32_le(bytes, ioff)? as usize;
             let Some(name) = sym_names.get(sym_idx).filter(|s| !s.is_empty()) else { continue };
-            let target_addr = sec.addr + slide + (idx as u64) * stride;
+            let target_addr = sec.addr.wrapping_add(slide).wrapping_add((idx as u64) * stride);
             // For pointer sections (__got / __la_symbol_ptr), slot_addr is the pointer slot;
             // for direct stub sections without GOT, negative/high bit marks direct stub trap patch.
             let slot_addr = if sec.sec_type == S_SYMBOL_STUBS { target_addr | (1u64 << 62) } else { target_addr };

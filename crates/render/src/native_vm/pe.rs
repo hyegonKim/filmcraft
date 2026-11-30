@@ -65,6 +65,11 @@ pub fn is_pe_binary(bytes: &[u8]) -> bool {
 
 /// Parses and maps a PE32+ DLL (`.8bf`, `.prm`, `.aex`, `.aip`) into `mem`.
 pub fn load_pe64<'a>(bytes: &'a [u8], mem: &mut PagedMemory) -> Result<(LoadedImageInfo, Vec<&'a [u8]>)> {
+    load_pe64_at(bytes, mem, None)
+}
+
+/// Parses and maps a PE32+ DLL into `mem`, optionally relocating it to `base_override`.
+pub fn load_pe64_at<'a>(bytes: &'a [u8], mem: &mut PagedMemory, base_override: Option<u64>) -> Result<(LoadedImageInfo, Vec<&'a [u8]>)> {
     if !is_pe_binary(bytes) {
         return Err(PluginHostError::InvalidBinary("not a valid PE binary".into()));
     }
@@ -86,7 +91,13 @@ pub fn load_pe64<'a>(bytes: &'a [u8], mem: &mut PagedMemory) -> Result<(LoadedIm
     let entry_rva = read_u32_le(bytes, opt_off + 16)?;
     let preferred_base = read_u64_le(bytes, opt_off + 24)?;
     let size_of_headers = read_u32_le(bytes, opt_off + 60)? as usize;
-    let image_base = if (0x0001_0000_0000..0x0100_0000_0000).contains(&preferred_base) { preferred_base } else { DEFAULT_IMAGE_BASE };
+    let image_base = if let Some(forced) = base_override {
+        forced
+    } else if (0x0001_0000_0000..0x0100_0000_0000).contains(&preferred_base) {
+        preferred_base
+    } else {
+        DEFAULT_IMAGE_BASE
+    };
 
     let dd_off = opt_off + 112;
     let num_rva_sizes = read_u32_le(bytes, opt_off + 108)?.min(16) as usize;
@@ -180,32 +191,44 @@ fn parse_pe_exports(bytes: &[u8], sections: &[PeSection], image_base: u64, exp_r
     if eo + 40 > bytes.len() {
         return Ok(exports);
     }
+    let ord_base = read_u32_le(bytes, eo + 16)?;
     let num_funcs = read_u32_le(bytes, eo + 20)?.min(8192);
     let num_names = read_u32_le(bytes, eo + 24)?.min(8192);
     let addr_funcs_rva = read_u32_le(bytes, eo + 28)?;
     let addr_names_rva = read_u32_le(bytes, eo + 32)?;
     let addr_ords_rva = read_u32_le(bytes, eo + 36)?;
-    let (Some(funcs_off), Some(names_off), Some(ords_off)) =
-        (rva_to_file_offset(sections, addr_funcs_rva), rva_to_file_offset(sections, addr_names_rva), rva_to_file_offset(sections, addr_ords_rva))
-    else {
+    let Some(funcs_off) = rva_to_file_offset(sections, addr_funcs_rva) else {
         return Ok(exports);
     };
-    for i in 0..num_names as usize {
-        let name_rva = read_u32_le(bytes, names_off + i * 4)?;
-        let ord_idx = read_u16_le(bytes, ords_off + i * 2)? as u32;
-        if ord_idx >= num_funcs {
-            continue;
-        }
-        let fn_rva = read_u32_le(bytes, funcs_off + (ord_idx as usize) * 4)?;
-        // Skip forwarded exports pointing inside the export directory
-        if fn_rva >= exp_rva && fn_rva < exp_rva.saturating_add(exp_size) {
-            continue;
-        }
-        if let Some(noff) = rva_to_file_offset(sections, name_rva) {
-            let name = read_file_cstring(bytes, noff);
-            if !name.is_empty() {
-                exports.insert(name, image_base + u64::from(fn_rva));
+    let mut named_ords = vec![false; num_funcs as usize];
+    if let (Some(names_off), Some(ords_off)) = (rva_to_file_offset(sections, addr_names_rva), rva_to_file_offset(sections, addr_ords_rva)) {
+        for i in 0..num_names as usize {
+            let name_rva = read_u32_le(bytes, names_off + i * 4)?;
+            let ord_idx = read_u16_le(bytes, ords_off + i * 2)? as u32;
+            if ord_idx >= num_funcs {
+                continue;
             }
+            named_ords[ord_idx as usize] = true;
+            let fn_rva = read_u32_le(bytes, funcs_off + (ord_idx as usize) * 4)?;
+            // Skip forwarded exports pointing inside the export directory
+            if fn_rva >= exp_rva && fn_rva < exp_rva.saturating_add(exp_size) {
+                continue;
+            }
+            if let Some(noff) = rva_to_file_offset(sections, name_rva) {
+                let name = read_file_cstring(bytes, noff);
+                if !name.is_empty() {
+                    exports.insert(name, image_base + u64::from(fn_rva));
+                }
+            }
+        }
+    }
+    for (idx, &is_named) in named_ords.iter().enumerate() {
+        if is_named {
+            continue;
+        }
+        let fn_rva = read_u32_le(bytes, funcs_off + idx * 4)?;
+        if fn_rva != 0 && !(fn_rva >= exp_rva && fn_rva < exp_rva.saturating_add(exp_size)) {
+            exports.insert(format!("#{}", ord_base.saturating_add(idx as u32)), image_base + u64::from(fn_rva));
         }
     }
     Ok(exports)

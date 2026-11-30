@@ -204,7 +204,7 @@ impl X64Cpu {
             ThunkOutcome::Int(v) => self.gpr[0] = v,
             ThunkOutcome::Float64(f) => self.xmm[0] = u128::from(f.to_bits()),
             ThunkOutcome::Float32(f) => self.xmm[0] = u128::from(f.to_bits()),
-            ThunkOutcome::InitTerm { .. } | ThunkOutcome::PiThreadsDoAll { .. } => {}
+            ThunkOutcome::InitTerm { .. } | ThunkOutcome::PiThreadsDoAll { .. } | ThunkOutcome::DialogBox { .. } | ThunkOutcome::Abort(_) => {}
         }
         self.gpr[4] = rsp + 8;
         self.rip = ret_addr;

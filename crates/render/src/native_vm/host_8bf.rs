@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::crt::{GuestVm, HostCallbackHandler, ThunkCallCtx, ThunkOutcome};
+use super::linker::{CompanionLibrary, discover_companions_from_path, link_and_init_all};
 use super::mem::PagedMemory;
 use super::{GuestOs, Limits, PluginDescriptor, PluginFormat, PluginHostError, Result, load_any_image, pipl, resolve_plugin_entrypoint};
 
@@ -450,17 +451,27 @@ impl HostCallbackHandler for ActiveFilterState<'_> {
 #[derive(Clone)]
 pub struct Filter8bfHost {
     binary: Vec<u8>,
+    companions: Vec<CompanionLibrary>,
     descriptor: PluginDescriptor,
     limits: Limits,
 }
 
 impl Filter8bfHost {
-    pub fn from_bytes(bytes: Vec<u8>, _file_hint: Option<&str>, limits: Limits) -> Result<Self> {
+    pub fn from_bytes(bytes: Vec<u8>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
+        Self::from_bytes_with_companions(bytes, Vec::new(), file_hint, limits)
+    }
+
+    pub fn from_bytes_with_companions(bytes: Vec<u8>, mut companions: Vec<CompanionLibrary>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
         if bytes.len() > limits.max_binary_bytes {
             return Err(PluginHostError::Limit(format!("binary size {} exceeds limit", bytes.len())));
         }
         let mut mem = PagedMemory::new(limits.max_memory_bytes);
         let (info, rsrc_blobs) = load_any_image(&bytes, &mut mem)?;
+        if companions.is_empty()
+            && let Some(hint) = file_hint
+        {
+            companions = discover_companions_from_path(std::path::Path::new(hint), &info.imports, limits.max_binary_bytes);
+        }
         let pipl = pipl::parse_pipl_from_blobs(&rsrc_blobs, &bytes);
         let (ep_name, ep_addr) = resolve_plugin_entrypoint(&info, &pipl, PluginFormat::Photoshop8bf)?;
         let descriptor = PluginDescriptor {
@@ -473,7 +484,16 @@ impl Filter8bfHost {
             pipl,
             exported_symbols: info.exports.keys().cloned().collect(),
         };
-        Ok(Self { binary: bytes, descriptor, limits })
+        Ok(Self { binary: bytes, companions, descriptor, limits })
+    }
+
+    pub fn with_companions(mut self, companions: Vec<CompanionLibrary>) -> Self {
+        self.companions = companions;
+        self
+    }
+
+    pub fn companions(&self) -> &[CompanionLibrary] {
+        &self.companions
     }
 
     pub fn descriptor(&self) -> &PluginDescriptor {
@@ -495,8 +515,7 @@ impl Filter8bfHost {
         let (_, ep_addr) = resolve_plugin_entrypoint(&info, &self.descriptor.pipl, PluginFormat::Photoshop8bf)?;
 
         let mut vm = GuestVm::new(info.arch, info.os, mem, limits);
-        vm.bind_imports(&info.imports)?;
-        vm.run_dll_attach(info.image_base, info.dll_entry)?;
+        link_and_init_all(&mut vm, &info, &self.companions, true)?;
 
         let layout = FilterRecordLayout::for_os(info.os);
         let filter_rec = vm.mem.heap_alloc(layout.total_size, true)?;

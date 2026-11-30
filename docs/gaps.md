@@ -26,7 +26,7 @@ platforms** G4, G9, G17; **performance** G16; **ecosystem** G11; **measurement**
 | G8 | UI fidelity: monitor handles, Effect Controls, docking | UI / UX | partly | 120–200 h |
 | G9 | Windows and Linux at run time | platforms | partly | 50–90 h |
 | G10 | Container and codec gaps on import | file format, codec | partly | 120–200 h |
-| G11 | No plugin hosting | ecosystem | no | 200–400 h |
+| G11 | GPU-only / custom-OS-dialog plugin SDKs | ecosystem | no | 80–160 h |
 | G12 | AI features | AI | no | 150–300 h |
 | G13 | Delivery formats | file format | no | 60–110 h |
 | G14 | Localization: 3 of the 12 key languages missing | localization | no | 150–230 h |
@@ -220,10 +220,11 @@ platforms** G4, G9, G17; **performance** G16; **ecosystem** G11; **measurement**
 
 ## G11. Plugin hosting
 
-- **Have (2026-11-29):** Cross-platform `#![forbid(unsafe_code)]`, zero-JIT Premiere `.prm` & After Effects `.aex` C++ binary video effect host (`crates/render/src/native_adobe.rs` + `crates/render/src/native_vm`: dual-ISA `x86_64` + `AArch64` VM, `PE32+` & `Mach-O` / Universal loader, `PF_Cmd_GLOBAL_SETUP` / `PF_Cmd_PARAMS_SETUP` live parameter discovery / `checkout_param` / `PF_WorldSuite2` / `PF_Iterate8Suite1` / `PF_Cmd_RENDER` + classic Premiere `xFilter`) across iOS, Android, macOS, Linux, Windows, and WebAssembly (`plugins.install`, `"Adobe Plug-ins"` folder), verified against shipped `ThresholdRGB.aex`, alongside `.drfx` / DCTL and `.ograf` HTML templates.
-- **Missing:** VST3 / Audio Units, OpenFX, GPU-only `PrGPUFilterModule` / `PF_Cmd_SMART_RENDER` hardware texture SDKs, custom native OS plug-in dialogs, UXP panels
-  (#325).
-- **Impact:** many professional editors depend on third-party GPU/OpenFX effects and audio plug-ins. **140–280 h.**
+- **Have (2026-11-29):** Cross-platform `#![forbid(unsafe_code)]`, zero-JIT C++ binary video & audio plug-in host (`crates/render/src/native_adobe.rs` + `crates/render/src/native_vm`: dual-ISA `x86_64` + `AArch64` VM across `PE32+`, `Mach-O` / Universal, and Linux/Android `ELF64` `.so`, multi-DLL companion shared-library dynamic linking via `linker.rs` with `DllMain` attach initialization):
+  - **Video C++ plug-ins (`.prm`, `.aex`, OpenFX `.ofx`):** Premiere `.prm` & After Effects `.aex` (`PF_Cmd_GLOBAL_SETUP` / `PF_Cmd_PARAMS_SETUP` live parameter discovery / `checkout_param` / `PF_WorldSuite2` / `PF_Iterate8Suite1` / `PF_IterateFloatSuite1` / `PF_Cmd_RENDER` + classic Premiere `xFilter`, verified against shipped `ThresholdRGB.aex`) and OpenFX 1.4 `.ofx` / `.ofx.bundle` (`OfxHostRuntime` `DescribeInContext` + linear `f32` `OfxBitDepthFloat` RGBA timeline rendering) across iOS, Android, macOS, Linux, Windows, and WebAssembly (`plugins.importNativeBinary`, `"native_adobe_plugin"`), alongside `.drfx` / DCTL and `.ograf` HTML templates.
+  - **Audio C++ DLL plug-ins (`.clap`, `.vst3`, Audition `.amio`):** Cross-platform inspection (`inspect_native_audio_dll`) and multi-channel planar `f32` DSP processing (`process_native_audio_dll` wrapping `AudioDllHost`) for CLAP 1.2 (`clap_entry`), Steinberg VST3 COM (`GetPluginFactory` / `IAudioProcessor`), and Adobe Audition `.amio` binaries.
+- **Missing:** Audio Units (`.component`), GPU-only `PrGPUFilterModule` / `PF_Cmd_SMART_RENDER` hardware texture SDKs, custom native OS plug-in UI windows, UXP panels (#325).
+- **Impact:** many professional editors depend on GPU-only 3D effects and custom-GUI audio plug-ins. **80–160 h.**
 
 ## G12. AI features
 

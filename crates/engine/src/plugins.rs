@@ -525,7 +525,11 @@ fn import_native_binary(s: &mut Session, p: &Value) -> Result<Value> {
     let apply_now = bool_p(p, "apply").unwrap_or(false) || p.get("clips").is_some();
     let targets = if apply_now && s.active_sequence().is_some() { target_video_clips(s, p, CMD).unwrap_or_default() } else { Vec::new() };
     let active_seq = s.state.active_sequence;
-    let prefix = if summary.kind == PluginKind::NativePremierePrm { "prm" } else { "aex" };
+    let prefix = match summary.kind {
+        PluginKind::NativePremierePrm => "prm",
+        PluginKind::OpenFxVideo | PluginKind::OpenFxTransition => "ofx",
+        _ => "aex",
+    };
 
     let mut id = String::new();
     s.edit("Import C++ Plug-in", |pr, _| {

@@ -66,7 +66,7 @@ impl Arm64Cpu {
             ThunkOutcome::Int(v) => self.x[0] = v,
             ThunkOutcome::Float64(f) => self.v[0] = u128::from(f.to_bits()),
             ThunkOutcome::Float32(f) => self.v[0] = u128::from(f.to_bits()),
-            ThunkOutcome::InitTerm { .. } | ThunkOutcome::PiThreadsDoAll { .. } => {}
+            ThunkOutcome::InitTerm { .. } | ThunkOutcome::PiThreadsDoAll { .. } | ThunkOutcome::DialogBox { .. } | ThunkOutcome::Abort(_) => {}
         }
         self.pc = self.x[30];
         Ok(())

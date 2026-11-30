@@ -1,6 +1,7 @@
-//! Memory-safe, zero-JIT cross-platform C++ binary plugin loader, dual-ISA (`x86_64` + `AArch64`)
-//! user-mode CPU emulator, and Adobe Host SDK runtime for `.8bf`, `.prm`, `.aex`, and `.aip`
-//! compiled C++ plugins across **iOS, Android, macOS, Linux, Windows, and WebAssembly**.
+//! Memory-safe, zero-JIT cross-platform C++ binary plugin loader, multi-DLL dynamic linker,
+//! dual-ISA (`x86_64` + `AArch64`) user-mode CPU emulator, and Host SDK runtime for `.8bf`,
+//! `.8bi`, `.prm`, `.aex`, `.aip`, `.ofx`, `.clap`, `.vst3`, `.amio`, `.apln`, `.api`, `.arx`,
+//! and `.xll` compiled C++ plugins across **iOS, Android, macOS, Linux, Windows, and WebAssembly**.
 
 #![allow(clippy::cognitive_complexity, dead_code)]
 
@@ -8,8 +9,13 @@ pub mod aarch64;
 pub mod crt;
 pub mod elf;
 pub mod host_8bf;
+pub mod host_8bi;
 pub mod host_ae_prm;
 pub mod host_aip;
+pub mod host_audio;
+pub mod host_doc_cad;
+pub mod host_ofx;
+pub mod linker;
 pub mod macho;
 pub mod mem;
 pub mod pe;
@@ -21,8 +27,13 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 pub use host_8bf::{Filter8bfHost, ImageBuffer8bf, PixelDepth8bf};
+pub use host_8bi::Format8biHost;
 pub use host_ae_prm::{AeParamKind, AeParamSpec, AePrmHost, RgbaFrame};
 pub use host_aip::{AipBezierSegment, AipHost, AipRegistrationProbe, AipSubpath};
+pub use host_audio::{AudioDllHost, AudioDllSummary};
+pub use host_doc_cad::{DocCadDllHost, DocCadDllSummary};
+pub use host_ofx::{OfxHostRuntime, OfxParamSpec, OfxPluginSummary};
+pub use linker::{CompanionLibrary, discover_companions_from_path, link_and_init_all};
 pub use pipl::PiplMetadata;
 
 /// Errors returned by the cross-platform C++ binary plugin loader and VM.
@@ -105,14 +116,23 @@ pub enum BinaryFormat {
     Elf64,
 }
 
-/// Adobe third-party C++ binary plugin family.
+/// Supported third-party C++ binary DLL/bundle plugin families across the Craft Suite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginFormat {
     Photoshop8bf,
+    Photoshop8bi,
     PremierePrm,
     AfterEffectsAex,
     IllustratorAip,
+    OpenFx,
+    ClapAudio,
+    Vst3Audio,
+    AuditionAmio,
+    InDesignApln,
+    AcrobatApi,
+    AutoCadArx,
+    ExcelXll,
 }
 
 impl PluginFormat {
@@ -120,12 +140,30 @@ impl PluginFormat {
         let lower = path_or_name.trim().to_ascii_lowercase();
         if lower.ends_with(".8bf") {
             Some(Self::Photoshop8bf)
+        } else if lower.ends_with(".8bi") || lower.ends_with(".8ba") || lower.ends_with(".8li") {
+            Some(Self::Photoshop8bi)
         } else if lower.ends_with(".prm") {
             Some(Self::PremierePrm)
         } else if lower.ends_with(".aex") {
             Some(Self::AfterEffectsAex)
         } else if lower.ends_with(".aip") {
             Some(Self::IllustratorAip)
+        } else if lower.ends_with(".ofx") {
+            Some(Self::OpenFx)
+        } else if lower.ends_with(".clap") {
+            Some(Self::ClapAudio)
+        } else if lower.ends_with(".vst3") {
+            Some(Self::Vst3Audio)
+        } else if lower.ends_with(".amio") {
+            Some(Self::AuditionAmio)
+        } else if lower.ends_with(".apln") || lower.ends_with(".rpln") || lower.ends_with(".pln") {
+            Some(Self::InDesignApln)
+        } else if lower.ends_with(".api") {
+            Some(Self::AcrobatApi)
+        } else if lower.ends_with(".arx") || lower.ends_with(".crx") || lower.ends_with(".dbx") {
+            Some(Self::AutoCadArx)
+        } else if lower.ends_with(".xll") {
+            Some(Self::ExcelXll)
         } else {
             None
         }
@@ -134,14 +172,23 @@ impl PluginFormat {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Photoshop8bf => "8bf",
+            Self::Photoshop8bi => "8bi",
             Self::PremierePrm => "prm",
             Self::AfterEffectsAex => "aex",
             Self::IllustratorAip => "aip",
+            Self::OpenFx => "ofx",
+            Self::ClapAudio => "clap",
+            Self::Vst3Audio => "vst3",
+            Self::AuditionAmio => "amio",
+            Self::InDesignApln => "apln",
+            Self::AcrobatApi => "api",
+            Self::AutoCadArx => "arx",
+            Self::ExcelXll => "xll",
         }
     }
 }
 
-/// One imported dynamic symbol slot (`IAT` entry on PE32+, `__got` / `__stubs` on Mach-O).
+/// One imported dynamic symbol slot (`IAT` entry on PE32+, `__got` / `__stubs` on Mach-O, `.got.plt` on ELF64).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportSymbol {
     pub library: String,
@@ -161,7 +208,7 @@ pub struct LoadedImageInfo {
     pub imports: Vec<ImportSymbol>,
 }
 
-/// Static inspection summary for any `.8bf`, `.prm`, `.aex`, or `.aip` binary.
+/// Static inspection summary for any supported C++ binary DLL/bundle plugin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginDescriptor {
@@ -175,7 +222,7 @@ pub struct PluginDescriptor {
     pub exported_symbols: Vec<String>,
 }
 
-/// Inspects a compiled `.8bf`, `.prm`, `.aex`, or `.aip` binary on any platform without executing it.
+/// Inspects a compiled C++ binary plugin on any platform without executing it.
 pub fn inspect_plugin_binary(bytes: &[u8], file_hint: Option<&str>) -> Result<PluginDescriptor> {
     if bytes.len() > Limits::default().max_binary_bytes {
         return Err(PluginHostError::Limit(format!("binary size {} exceeds limit", bytes.len())));
@@ -206,12 +253,26 @@ pub(crate) fn load_any_image<'a>(bytes: &'a [u8], mem: &mut mem::PagedMemory) ->
     } else if elf::is_elf64(bytes) {
         elf::load_elf64(bytes, mem)
     } else {
-        Err(PluginHostError::InvalidBinary("expected 64-bit PE32+ (.8bf/.prm/.aex/.aip), Mach-O/Universal (.plugin/.bundle), or ELF64 (.so) binary".into()))
+        Err(PluginHostError::InvalidBinary(
+            "expected 64-bit PE32+ (.8bf/.8bi/.prm/.aex/.aip/.ofx/.vst3/.clap/.amio/.apln/.api/.arx/.xll), Mach-O/Universal, or ELF64 (.so) binary".into(),
+        ))
     }
 }
 
 fn infer_format_from_exports(exports: &BTreeMap<String, u64>) -> PluginFormat {
-    if exports.contains_key("EntryPointFunc")
+    if exports.contains_key("OfxGetPlugin") || exports.contains_key("_OfxGetPlugin") {
+        PluginFormat::OpenFx
+    } else if exports.contains_key("clap_entry") || exports.contains_key("_clap_entry") {
+        PluginFormat::ClapAudio
+    } else if exports.contains_key("GetPluginFactory") || exports.contains_key("_GetPluginFactory") {
+        PluginFormat::Vst3Audio
+    } else if exports.contains_key("acrxEntryPoint") || exports.contains_key("_acrxEntryPoint") {
+        PluginFormat::AutoCadArx
+    } else if exports.contains_key("xlAutoOpen") || exports.contains_key("_xlAutoOpen") {
+        PluginFormat::ExcelXll
+    } else if exports.contains_key("GetPlugIn") || exports.contains_key("_GetPlugIn") {
+        PluginFormat::InDesignApln
+    } else if exports.contains_key("EntryPointFunc")
         || exports.contains_key("EffectMain")
         || exports.contains_key("EffectMainExtra")
         || exports.contains_key("MainEntry")
@@ -256,10 +317,18 @@ pub(crate) fn resolve_plugin_entrypoint(info: &LoadedImageInfo, pipl: &PiplMetad
         }
     }
     let defaults: &[&str] = match format {
-        PluginFormat::Photoshop8bf => &["PluginMain", "_PluginMain", "FilterMain"],
+        PluginFormat::Photoshop8bf | PluginFormat::Photoshop8bi => &["PluginMain", "_PluginMain", "FilterMain"],
         PluginFormat::PremierePrm => &["EffectMain", "EffectMainExtra", "EntryPointFunc", "MainEntry", "xFilter", "PluginMain"],
         PluginFormat::AfterEffectsAex => &["EntryPointFunc", "EffectMain", "EffectMainExtra", "MainEntry", "PluginMain"],
         PluginFormat::IllustratorAip => &["PluginMain", "_PluginMain", "Main"],
+        PluginFormat::OpenFx => &["OfxGetPlugin", "OfxGetNumberOfPlugins"],
+        PluginFormat::ClapAudio => &["clap_entry"],
+        PluginFormat::Vst3Audio => &["GetPluginFactory"],
+        PluginFormat::AuditionAmio => &["AmioEntryPoint", "GetAmioInterface", "PluginMain"],
+        PluginFormat::InDesignApln => &["GetPlugIn", "CraftFilterText", "PlugInMain"],
+        PluginFormat::AcrobatApi => &["PlugInMain", "CraftFilterText"],
+        PluginFormat::AutoCadArx => &["acrxEntryPoint"],
+        PluginFormat::ExcelXll => &["xlAutoOpen"],
     };
     candidates.extend_from_slice(defaults);
     for cand in candidates {

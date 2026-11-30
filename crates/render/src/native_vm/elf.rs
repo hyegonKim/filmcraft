@@ -89,6 +89,11 @@ struct ElfSym {
 
 /// Loads a 64-bit Linux or Android ELF shared library (`.so`, `.8bf`, `.prm`, `.aex`, `.aip`).
 pub fn load_elf64<'a>(bytes: &'a [u8], mem: &mut PagedMemory) -> Result<(LoadedImageInfo, Vec<&'a [u8]>)> {
+    load_elf64_at(bytes, mem, None)
+}
+
+/// Loads a 64-bit Linux or Android ELF shared library, optionally relocating it to `base_override`.
+pub fn load_elf64_at<'a>(bytes: &'a [u8], mem: &mut PagedMemory, base_override: Option<u64>) -> Result<(LoadedImageInfo, Vec<&'a [u8]>)> {
     if !is_elf64(bytes) {
         return Err(PluginHostError::InvalidBinary("not a 64-bit little-endian ELF binary".into()));
     }
@@ -102,7 +107,7 @@ pub fn load_elf64<'a>(bytes: &'a [u8], mem: &mut PagedMemory) -> Result<(LoadedI
         other => return Err(PluginHostError::UnsupportedArch(format!("unsupported ELF e_machine {other}"))),
     };
 
-    let (load_bias, image_base) = map_load_segments(bytes, mem)?;
+    let (load_bias, image_base) = map_load_segments(bytes, mem, base_override)?;
     let sections = parse_sections(bytes)?;
     let mut os = GuestOs::Linux;
     let mut rsrc_blobs: Vec<&'a [u8]> = Vec::new();
@@ -115,7 +120,7 @@ pub fn load_elf64<'a>(bytes: &'a [u8], mem: &mut PagedMemory) -> Result<(LoadedI
     Ok((LoadedImageInfo { format: BinaryFormat::Elf64, arch, os, image_base, dll_entry: None, exports, imports }, rsrc_blobs))
 }
 
-fn map_load_segments(bytes: &[u8], mem: &mut PagedMemory) -> Result<(u64, u64)> {
+fn map_load_segments(bytes: &[u8], mem: &mut PagedMemory, base_override: Option<u64>) -> Result<(u64, u64)> {
     let phoff = u64_le(bytes, 32)? as usize;
     let phentsize = u16_le(bytes, 54)? as usize;
     let phnum = (u16_le(bytes, 56)? as usize).min(128);
@@ -146,7 +151,8 @@ fn map_load_segments(bytes: &[u8], mem: &mut PagedMemory) -> Result<(u64, u64)> 
         return Err(PluginHostError::InvalidBinary("ELF64 image contains zero PT_LOAD segments".into()));
     }
 
-    let load_bias = DEFAULT_IMAGE_BASE.saturating_sub(min_vaddr);
+    let target_base = base_override.unwrap_or(DEFAULT_IMAGE_BASE);
+    let load_bias = target_base.wrapping_sub(min_vaddr);
     let image_base = min_vaddr.wrapping_add(load_bias);
     for (vaddr, memsz, foff, fsz) in loads {
         let dst = vaddr.wrapping_add(load_bias);

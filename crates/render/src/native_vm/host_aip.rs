@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::crt::{GuestVm, HostCallbackHandler, ThunkCallCtx, ThunkOutcome};
+use super::linker::{CompanionLibrary, discover_companions_from_path, link_and_init_all};
 use super::mem::PagedMemory;
 use super::{GuestOs, Limits, PluginDescriptor, PluginFormat, PluginHostError, Result, load_any_image, pipl, resolve_plugin_entrypoint};
 
@@ -443,11 +444,35 @@ impl HostCallbackHandler for AipRuntimeState {
             }
             CB_LIVEEFFECT_ADD => {
                 let id = 0xEF00_0001 + self.registered_effects.len() as u64;
-                let out_slot = if ctx.arg(2) > 0x10000 { ctx.arg(2) } else { ctx.arg(3) };
+                let (data_ptr, out_slot) = if ctx.arg(0) == SP_PLUGIN_SELF {
+                    let slot = if ctx.arg(2) > 0x10000 { ctx.arg(2) } else { ctx.arg(3) };
+                    (ctx.arg(1), slot)
+                } else {
+                    let slot = if ctx.arg(1) > 0x10000 && ctx.arg(2) == 0 {
+                        ctx.arg(1)
+                    } else if ctx.arg(2) > 0x10000 {
+                        ctx.arg(2)
+                    } else {
+                        ctx.arg(3)
+                    };
+                    (ctx.arg(0), slot)
+                };
+                let title = if data_ptr > 0x10000 {
+                    let t_ptr = ctx
+                        .mem
+                        .read_u64(data_ptr + 0x10)
+                        .ok()
+                        .filter(|&p| p > 0x10000)
+                        .or_else(|| ctx.mem.read_u64(data_ptr + 0x08).ok().filter(|&p| p > 0x10000))
+                        .unwrap_or(0);
+                    if t_ptr > 0x10000 { ctx.mem.read_cstring(t_ptr, 128).unwrap_or_default() } else { String::new() }
+                } else {
+                    String::new()
+                };
                 if out_slot > 0x10000 {
                     ctx.mem.write_u64(out_slot, id)?;
                 }
-                self.registered_effects.push((id, String::new()));
+                self.registered_effects.push((id, title));
                 Ok(ThunkOutcome::Int(0))
             }
             CB_MENU_ADD => {
@@ -715,17 +740,27 @@ fn read_ai_segment(mem: &PagedMemory, addr: u64) -> Result<AipBezierSegment> {
 #[derive(Clone)]
 pub struct AipHost {
     binary: Vec<u8>,
+    companions: Vec<CompanionLibrary>,
     descriptor: PluginDescriptor,
     limits: Limits,
 }
 
 impl AipHost {
-    pub fn from_bytes(bytes: Vec<u8>, _file_hint: Option<&str>, limits: Limits) -> Result<Self> {
+    pub fn from_bytes(bytes: Vec<u8>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
+        Self::from_bytes_with_companions(bytes, Vec::new(), file_hint, limits)
+    }
+
+    pub fn from_bytes_with_companions(bytes: Vec<u8>, mut companions: Vec<CompanionLibrary>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
         if bytes.len() > limits.max_binary_bytes {
             return Err(PluginHostError::Limit(format!("binary size {} exceeds limit", bytes.len())));
         }
         let mut mem = PagedMemory::new(limits.max_memory_bytes);
         let (info, rsrc_blobs) = load_any_image(&bytes, &mut mem)?;
+        if companions.is_empty()
+            && let Some(hint) = file_hint
+        {
+            companions = discover_companions_from_path(std::path::Path::new(hint), &info.imports, limits.max_binary_bytes);
+        }
         let pipl = pipl::parse_pipl_from_blobs(&rsrc_blobs, &bytes);
         let (ep_name, ep_addr) = resolve_plugin_entrypoint(&info, &pipl, PluginFormat::IllustratorAip)?;
         let descriptor = PluginDescriptor {
@@ -738,7 +773,16 @@ impl AipHost {
             pipl,
             exported_symbols: info.exports.keys().cloned().collect(),
         };
-        Ok(Self { binary: bytes, descriptor, limits })
+        Ok(Self { binary: bytes, companions, descriptor, limits })
+    }
+
+    pub fn with_companions(mut self, companions: Vec<CompanionLibrary>) -> Self {
+        self.companions = companions;
+        self
+    }
+
+    pub fn companions(&self) -> &[CompanionLibrary] {
+        &self.companions
     }
 
     pub fn descriptor(&self) -> &PluginDescriptor {
@@ -746,7 +790,12 @@ impl AipHost {
     }
 
     pub fn with_instruction_budget(&self, instruction_budget: u64) -> Self {
-        Self { binary: self.binary.clone(), descriptor: self.descriptor.clone(), limits: Limits { instruction_budget, ..self.limits } }
+        Self {
+            binary: self.binary.clone(),
+            companions: self.companions.clone(),
+            descriptor: self.descriptor.clone(),
+            limits: Limits { instruction_budget, ..self.limits },
+        }
     }
 
     /// Runs `"SP Access"` / `"Reload"` + `"SP Interface"` / `"Startup"` + `"Shutdown"` + `"Unload"`
@@ -759,8 +808,7 @@ impl AipHost {
         let (_, ep_addr) = resolve_plugin_entrypoint(&info, &self.descriptor.pipl, PluginFormat::IllustratorAip)?;
 
         let mut vm = GuestVm::new(info.arch, info.os, mem, probe_limits);
-        vm.bind_imports(&info.imports)?;
-        vm.run_dll_attach(info.image_base, info.dll_entry)?;
+        link_and_init_all(&mut vm, &info, &self.companions, true)?;
 
         let sp_basic = build_sp_basic_suite(&mut vm)?;
         let msg_buf = vm.mem.heap_alloc(128, true)?;
@@ -812,8 +860,7 @@ impl AipHost {
         let (_, ep_addr) = resolve_plugin_entrypoint(&info, &self.descriptor.pipl, PluginFormat::IllustratorAip)?;
 
         let mut vm = GuestVm::new(info.arch, info.os, mem, self.limits);
-        vm.bind_imports(&info.imports)?;
-        vm.run_dll_attach(info.image_base, info.dll_entry)?;
+        link_and_init_all(&mut vm, &info, &self.companions, true)?;
 
         let sp_basic = build_sp_basic_suite(&mut vm)?;
         let msg_buf = vm.mem.heap_alloc(128, true)?;

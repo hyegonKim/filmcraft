@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::crt::{GuestVm, HostCallbackHandler, ThunkCallCtx, ThunkOutcome};
+use super::linker::{CompanionLibrary, discover_companions_from_path, link_and_init_all};
 use super::mem::PagedMemory;
 use super::{Limits, PluginDescriptor, PluginFormat, PluginHostError, Result, load_any_image, pipl, resolve_plugin_entrypoint};
 
@@ -566,6 +567,7 @@ struct AePreparedSession {
 /// Cross-platform After Effects `.aex` & Premiere Pro `.prm` C++ binary host.
 pub struct AePrmHost {
     binary: Vec<u8>,
+    companions: Vec<CompanionLibrary>,
     descriptor: PluginDescriptor,
     params: Vec<AeParamSpec>,
     is_legacy_premiere_xfilter: bool,
@@ -578,6 +580,7 @@ impl Clone for AePrmHost {
     fn clone(&self) -> Self {
         Self {
             binary: self.binary.clone(),
+            companions: self.companions.clone(),
             descriptor: self.descriptor.clone(),
             params: self.params.clone(),
             is_legacy_premiere_xfilter: self.is_legacy_premiere_xfilter,
@@ -590,11 +593,20 @@ impl Clone for AePrmHost {
 
 impl AePrmHost {
     pub fn from_bytes(bytes: Vec<u8>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
+        Self::from_bytes_with_companions(bytes, Vec::new(), file_hint, limits)
+    }
+
+    pub fn from_bytes_with_companions(bytes: Vec<u8>, mut companions: Vec<CompanionLibrary>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
         if bytes.len() > limits.max_binary_bytes {
             return Err(PluginHostError::Limit(format!("binary size {} exceeds limit", bytes.len())));
         }
         let mut mem = PagedMemory::new(limits.max_memory_bytes);
         let (info, rsrc_blobs) = load_any_image(&bytes, &mut mem)?;
+        if companions.is_empty()
+            && let Some(hint) = file_hint
+        {
+            companions = discover_companions_from_path(std::path::Path::new(hint), &info.imports, limits.max_binary_bytes);
+        }
         let pipl = pipl::parse_pipl_from_blobs(&rsrc_blobs, &bytes);
         let fmt = file_hint.and_then(PluginFormat::from_extension).or(pipl.format_hint).unwrap_or(PluginFormat::AfterEffectsAex);
         let (ep_name, ep_addr) = resolve_plugin_entrypoint(&info, &pipl, fmt)?;
@@ -610,7 +622,8 @@ impl AePrmHost {
             exported_symbols: info.exports.keys().cloned().collect(),
         };
 
-        let mut host = Self { binary: bytes, descriptor, params: Vec::new(), is_legacy_premiere_xfilter, limits, session: None, global_setup_count: 0 };
+        let mut host =
+            Self { binary: bytes, companions, descriptor, params: Vec::new(), is_legacy_premiere_xfilter, limits, session: None, global_setup_count: 0 };
         if !is_legacy_premiere_xfilter
             && host.ensure_session().is_ok()
             && let Some(sess) = &host.session
@@ -618,6 +631,10 @@ impl AePrmHost {
             host.params = sess.active_specs.clone();
         }
         Ok(host)
+    }
+
+    pub fn companions(&self) -> &[CompanionLibrary] {
+        &self.companions
     }
 
     pub fn descriptor(&self) -> &PluginDescriptor {
@@ -641,8 +658,7 @@ impl AePrmHost {
         let (info, _) = load_any_image(&self.binary, &mut mem)?;
         let (_, ep_addr) = resolve_plugin_entrypoint(&info, &self.descriptor.pipl, self.descriptor.plugin_format)?;
         let mut vm = GuestVm::new(info.arch, info.os, mem, self.limits);
-        vm.bind_imports(&info.imports)?;
-        vm.run_dll_attach(info.image_base, info.dll_entry)?;
+        link_and_init_all(&mut vm, &info, &self.companions, true)?;
 
         let (in_data, out_data) = build_in_out_data(&mut vm, 64, 64, 0.0, self.descriptor.plugin_format)?;
         let mut state = AeHostState::new();
@@ -766,8 +782,7 @@ impl AePrmHost {
         let (info, _) = load_any_image(&self.binary, &mut mem)?;
         let (_, ep_addr) = resolve_plugin_entrypoint(&info, &self.descriptor.pipl, PluginFormat::PremierePrm)?;
         let mut vm = GuestVm::new(info.arch, info.os, mem, self.limits);
-        vm.bind_imports(&info.imports)?;
-        vm.run_dll_attach(info.image_base, info.dll_entry)?;
+        link_and_init_all(&mut vm, &info, &self.companions, true)?;
 
         let rowbytes = (input.width as usize) * 4;
         let total = rowbytes * (input.height as usize);
