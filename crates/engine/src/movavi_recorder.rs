@@ -9,6 +9,13 @@
 //!   - Numbered step callouts (`1`, `2`, `3`…)
 //!   - Movavi's signature **tapered `Shaped Arrows`**
 
+use std::io::Cursor;
+
+use filmcraft_export::rgba_to_yuv420_8;
+use filmcraft_h264enc::{Encoder as H264RawEncoder, EncoderConfig as H264Config, PacketFormat, RateControl, YuvFrame};
+use filmcraft_isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+use filmcraft_project::{decode_base64, encode_base64};
+use filmcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -34,6 +41,18 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             "Evaluate RecordScheduler State",
             r#"{"startEpochMs":n,"durationSec":n,"nowEpochMs":n,"postAction":str?}"#,
             cmd_check_schedule,
+        ),
+        query(
+            "recorder.renderOverlays",
+            "Render SCUtilCaptureOverlays onto RGBA8 Frame",
+            r#"{"width":n,"height":n,"rgbaBase64":str,"overlay":obj}"#,
+            cmd_render_overlays,
+        ),
+        query(
+            "recorder.encodeCaptureMp4",
+            "Encode Screen Capture RGBA8 Frames & Overlays to H.264 MP4",
+            r#"{"width":n?,"height":n?,"fps":n?,"bitrateKbps":n?,"framesBase64":[str]?,"overlays":[obj]?,"outPath":str?}"#,
+            cmd_encode_capture_mp4,
         ),
     ]
 }
@@ -560,6 +579,71 @@ fn glyph_5x7(c: char) -> [u8; 7] {
     }
 }
 
+/// Pure-Rust screen capture encoder: burns [`CaptureOverlayFrameSpec`] annotations (`SCUtilCaptureOverlays`)
+/// onto each RGBA8 frame, converts to BT.709 limited-range `YUV420p`, encodes H.264/AVC packets via
+/// [`filmcraft_h264enc`], and muxes a fast-start ISO-BMFF `.mp4` container via [`filmcraft_isobmff`].
+pub fn encode_capture_frames_h264_mp4(
+    frames_rgba: &[Vec<u8>],
+    (width, height): (u32, u32),
+    fps: u32,
+    bitrate_kbps: u32,
+    overlays: &[CaptureOverlayFrameSpec],
+) -> std::result::Result<Vec<u8>, String> {
+    if frames_rgba.is_empty() {
+        return Err("at least one RGBA8 frame is required to encode capture MP4".into());
+    }
+    let w = (width.max(16) + 1) & !1;
+    let h = (height.max(16) + 1) & !1;
+    if w > 8192 || h > 8192 {
+        return Err(format!("capture dimensions {w}x{h} exceed 8192x8192 encoder limit"));
+    }
+    let expected_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    let safe_fps = fps.clamp(1, 240);
+    let mut cfg = H264Config::new(w, h, safe_fps, 1);
+    cfg.format = PacketFormat::LengthPrefixed;
+    cfg.keyint = (safe_fps * 2).max(1);
+    cfg.rate = RateControl::Vbr { target_kbps: bitrate_kbps.clamp(128, 100_000), max_kbps: bitrate_kbps.clamp(128, 100_000).saturating_mul(3) / 2 };
+
+    let mut enc = H264RawEncoder::new(cfg).map_err(|e| format!("H.264 encoder init failed: {e}"))?;
+    let cw = (w as usize).div_ceil(2);
+    let (mut y_plane, mut u_plane, mut v_plane) = (Vec::new(), Vec::new(), Vec::new());
+    let mut packets = Vec::new();
+
+    for (idx, raw) in frames_rgba.iter().enumerate() {
+        if raw.len() < expected_len {
+            return Err(format!("frame {idx} has {} bytes, expected at least {expected_len} for {w}x{h} RGBA8", raw.len()));
+        }
+        let mut work = raw[..expected_len].to_vec();
+        if let Some(ov) = overlays.get(idx).or_else(|| overlays.last()) {
+            render_capture_overlays_rgba(&mut work, w, h, ov);
+        }
+        rgba_to_yuv420_8(&work, w as usize, h as usize, &mut y_plane, &mut u_plane, &mut v_plane);
+        let yuv = YuvFrame { y: &y_plane, u: &u_plane, v: &v_plane, y_stride: w as usize, uv_stride: cw };
+        let encoded = enc.try_encode(&yuv, idx as i64).map_err(|e| format!("H.264 encode frame {idx} failed: {e}"))?;
+        packets.extend(encoded);
+    }
+    packets.extend(enc.flush());
+
+    let avcc = AvcConfig::parse(&enc.avcc()).unwrap_or_else(|_| {
+        let (sps, pps) = enc.sps_pps();
+        AvcConfig::new(vec![sps], vec![pps], 4)
+    });
+    let sample_entry = SampleEntry::avc(avcc, w as u16, h as u16);
+    let cursor = Cursor::new(Vec::new());
+    let mut mux = Mp4Writer::new(cursor, WriterOptions::new(Brand::Mp4)).map_err(|e| format!("MP4 muxer init failed: {e}"))?;
+    let mut track_cfg = TrackConfig::new(sample_entry, safe_fps);
+    if enc.delay() > 0 {
+        track_cfg.media_start = Some(1);
+    }
+    let track_id = mux.add_track(track_cfg).map_err(|e| format!("MP4 add_track failed: {e}"))?;
+    for pkt in &packets {
+        mux.write_sample(track_id, WriteSample { data: &pkt.data, duration: 1, composition_offset: (pkt.pts - pkt.dts) as i32, is_sync: pkt.keyframe })
+            .map_err(|e| format!("MP4 write_sample failed: {e}"))?;
+    }
+    let finished = mux.finish_faststart().map_err(|e| format!("MP4 finish_faststart failed: {e}"))?;
+    Ok(finished.into_inner())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Engine Command Handlers
 // ---------------------------------------------------------------------------------------------
@@ -608,6 +692,94 @@ fn cmd_check_schedule(_: &mut Session, p: &Value) -> Result<Value> {
     let post_action = str_p(p, "postAction").and_then(PostRecordAction::from_name).unwrap_or_default();
     let sched = RecordSchedule { enabled: true, start_epoch_ms: start, duration_sec: dur, post_action };
     serde_json::to_value(sched.evaluate(now)).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+fn cmd_render_overlays(_: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "recorder.renderOverlays";
+    let w = u64_p(p, "width").ok_or_else(|| bad(CMD, "need `width`"))? as u32;
+    let h = u64_p(p, "height").ok_or_else(|| bad(CMD, "need `height`"))? as u32;
+    let b64 = str_p(p, "rgbaBase64").ok_or_else(|| bad(CMD, "need `rgbaBase64`"))?;
+    let mut rgba = decode_base64(b64).map_err(|e| bad(CMD, format!("invalid `rgbaBase64`: {e}")))?;
+    let overlay_val = p.get("overlay").cloned().unwrap_or_else(|| json!({}));
+    let spec: CaptureOverlayFrameSpec = serde_json::from_value(overlay_val).map_err(|e| bad(CMD, format!("invalid `overlay`: {e}")))?;
+    render_capture_overlays_rgba(&mut rgba, w, h, &spec);
+    Ok(json!({
+        "width": w,
+        "height": h,
+        "rgbaBase64": encode_base64(&rgba),
+    }))
+}
+
+fn cmd_encode_capture_mp4(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "recorder.encodeCaptureMp4";
+    let fps = u64_p(p, "fps").unwrap_or(30).clamp(1, 240) as u32;
+    let kbps = u64_p(p, "bitrateKbps").unwrap_or(4_000).clamp(128, 100_000) as u32;
+    let overlays: Vec<CaptureOverlayFrameSpec> =
+        p.get("overlays").and_then(Value::as_array).map(|arr| arr.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect()).unwrap_or_default();
+
+    let (w, h, frames) = if let Some(arr) = p.get("framesBase64").and_then(Value::as_array) {
+        let fw = u64_p(p, "width").ok_or_else(|| bad(CMD, "need `width` with `framesBase64`"))? as u32;
+        let fh = u64_p(p, "height").ok_or_else(|| bad(CMD, "need `height` with `framesBase64`"))? as u32;
+        let mut decoded = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().take(1800).enumerate() {
+            let b64 = item.as_str().ok_or_else(|| bad(CMD, format!("frame {idx} must be a base64 string")))?;
+            decoded.push(decode_base64(b64).map_err(|e| bad(CMD, format!("frame {idx} base64 error: {e}")))?);
+        }
+        (fw, fh, decoded)
+    } else if let Some(seq) = s.active_sequence() {
+        let rate = seq.settings.frame_rate;
+        let fd = rate.frame_duration().0.max(1);
+        let n_frames = (u64_p(p, "maxFrames").unwrap_or(24) as usize).clamp(1, 300).min(((seq.duration().0 / fd) as usize).max(1));
+        let mut rendered = Vec::with_capacity(n_frames);
+        let (mut rw, mut rh) = (0u32, 0u32);
+        for fi in 0..n_frames {
+            if let Some(img) = s.render_program_at(0.25, Tick(fi as i64 * fd))
+                && img.w >= 16
+                && img.h >= 16
+            {
+                let ew = (img.w as u32) & !1;
+                let eh = (img.h as u32) & !1;
+                if rw == 0 {
+                    rw = ew;
+                    rh = eh;
+                }
+                if ew == rw && eh == rh {
+                    let full = img.over_black_rgba8();
+                    let mut cropped = Vec::with_capacity((rw * rh * 4) as usize);
+                    for y in 0..(rh as usize) {
+                        let row = y * img.w * 4;
+                        cropped.extend_from_slice(&full[row..row + (rw as usize) * 4]);
+                    }
+                    rendered.push(cropped);
+                }
+            }
+        }
+        if rendered.is_empty() {
+            return Err(bad(CMD, "could not render frames from active sequence"));
+        }
+        (rw, rh, rendered)
+    } else {
+        return Err(bad(CMD, "supply `framesBase64` or open an active sequence"));
+    };
+
+    let mp4_bytes = encode_capture_frames_h264_mp4(&frames, (w, h), fps, kbps, &overlays).map_err(|e| bad(CMD, e))?;
+    if let Some(out_path) = str_p(p, "outPath") {
+        s.services.write_file(out_path, &mp4_bytes).map_err(|e| bad(CMD, format!("cannot write `{out_path}`: {e}")))?;
+        return Ok(json!({
+            "outPath": out_path,
+            "bytes": mp4_bytes.len(),
+            "frames": frames.len(),
+            "width": w,
+            "height": h,
+        }));
+    }
+    Ok(json!({
+        "bytes": mp4_bytes.len(),
+        "frames": frames.len(),
+        "width": w,
+        "height": h,
+        "base64": encode_base64(&mp4_bytes),
+    }))
 }
 
 #[cfg(test)]
@@ -685,5 +857,47 @@ mod tests {
             frame[i] != 16 || frame[i + 1] != 16 || frame[i + 2] != 16
         });
         assert!(any_hud_ink, "keystroke HUD pill rendered");
+    }
+
+    #[test]
+    fn capture_h264_mp4_encoder_and_lossless_tkhd_rotation_roundtrip() {
+        use crate::movavi_converter::{RotationDegrees, patch_mp4_tkhd_rotation_bytes};
+
+        let (w, h) = (64u32, 48u32);
+        let mut frames = Vec::new();
+        for fi in 0..6u8 {
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for px in rgba.as_chunks_mut::<4>().0 {
+                *px = [30 + fi * 20, 80, 190, 255];
+            }
+            frames.push(rgba);
+        }
+        let overlays = vec![CaptureOverlayFrameSpec {
+            cursor_pos: Some((32.0, 24.0)),
+            cursor_halo_radius: 10.0,
+            cursor_halo_color: [255, 220, 40, 180],
+            keystroke_hud: Some("Ctrl+R".into()),
+            ..Default::default()
+        }];
+
+        let mp4 = encode_capture_frames_h264_mp4(&frames, (w, h), 30, 1_500, &overlays).expect("encode H.264 MP4");
+        assert!(mp4.len() > 256);
+        assert_eq!(&mp4[4..8], b"ftyp", "fast-start ISO-BMFF starts with ftyp");
+        assert!(mp4.windows(4).any(|w4| w4 == b"moov"), "contains moov box");
+        assert!(mp4.windows(4).any(|w4| w4 == b"avc1"), "contains H.264 avc1 sample entry");
+
+        // Lossless SuperSpeed 90° tkhd rotation on the real H.264 MP4 container
+        let (rotated_mp4, patched_tracks) = patch_mp4_tkhd_rotation_bytes(&mp4, RotationDegrees::Deg90).expect("patch tkhd 90°");
+        assert_eq!(patched_tracks, 1);
+        assert_eq!(rotated_mp4.len(), mp4.len(), "zero-re-encode stream copy keeps exact byte length");
+        assert_ne!(rotated_mp4, mp4, "tkhd matrix bytes changed");
+
+        // Engine command round-trip (`recorder.encodeCaptureMp4` + `converter.losslessRotateMp4`)
+        let mut s = Session::default();
+        s.execute("file.openDemoProject", json!({})).expect("open demo");
+        let enc_res = s.execute("recorder.encodeCaptureMp4", json!({"maxFrames": 3, "fps": 24})).expect("cmd encodeCaptureMp4");
+        let b64 = enc_res["base64"].as_str().expect("mp4 base64");
+        let rot_res = s.execute("converter.losslessRotateMp4", json!({"rotation": 180, "base64": b64})).expect("cmd losslessRotateMp4");
+        assert_eq!(rot_res["patchedTracks"], 1);
     }
 }

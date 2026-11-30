@@ -2268,6 +2268,7 @@ dependencies = [
  "filmcraft-format",
  "filmcraft-frame",
  "filmcraft-geom",
+ "filmcraft-h264enc",
  "filmcraft-interchange",
  "filmcraft-isobmff",
  "filmcraft-media",

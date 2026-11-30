@@ -69,9 +69,10 @@ fn effects_list_reports_folders_and_badges() {
     let in_folder = |folder: &str| arr.iter().filter(listed).filter(|e| e["folder"] == folder).count();
     assert_eq!(find("native_adobe_plugin")["category"], json!(["Video Effects", "Adobe Plug-ins"]));
     // FilmCraft's additional folders sit beside the built-in Premiere catalog.
-    let (resolve, material, adobe_plugins) = (in_folder("ResolveFX"), in_folder("3D & Material"), in_folder("Adobe Plug-ins"));
-    assert_eq!((resolve, material, adobe_plugins), (6, 3, 1), "FilmCraft's own Video Effects folders");
-    assert_eq!(arr.iter().filter(listed).count() - resolve - material - adobe_plugins, 102, "Premiere 27's current Video Effects");
+    let (resolve, material, adobe_plugins, movavi) =
+        (in_folder("ResolveFX"), in_folder("3D & Material"), in_folder("Adobe Plug-ins"), in_folder("Movavi Suite"));
+    assert_eq!((resolve, material, adobe_plugins, movavi), (6, 3, 1, 3), "FilmCraft's own Video Effects folders");
+    assert_eq!(arr.iter().filter(listed).count() - resolve - material - adobe_plugins - movavi, 102, "Premiere 27's current Video Effects");
 }
 
 #[test]

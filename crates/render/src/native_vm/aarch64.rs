@@ -59,7 +59,20 @@ impl Arm64Cpu {
     }
 
     fn handle_thunk_trap(&mut self, thunk_idx: u32, vm: &mut GuestVm, handler: &mut dyn HostCallbackHandler) -> Result<()> {
-        let args = [self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5], self.x[6], self.x[7]];
+        let args = [
+            self.x[0],
+            self.x[1],
+            self.x[2],
+            self.x[3],
+            self.x[4],
+            self.x[5],
+            self.x[6],
+            self.x[7],
+            vm.mem.read_u64(self.sp).unwrap_or(0),
+            vm.mem.read_u64(self.sp + 8).unwrap_or(0),
+            vm.mem.read_u64(self.sp + 16).unwrap_or(0),
+            vm.mem.read_u64(self.sp + 24).unwrap_or(0),
+        ];
         let fargs = [f64::from_bits(self.v[0] as u64), f64::from_bits(self.v[1] as u64), f64::from_bits(self.v[2] as u64), f64::from_bits(self.v[3] as u64)];
         let outcome = vm.dispatch_thunk(thunk_idx, args, fargs, handler)?;
         match outcome {

@@ -119,7 +119,7 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     if !e.enabled || img.w == 0 || img.h == 0 {
         return;
     }
-    if crate::vfx::apply(img, e, cx) || crate::resolve_fx::apply(img, e, cx) || crate::stage3d::apply(img, e, cx) {
+    if crate::vfx::apply(img, e, cx) || crate::resolve_fx::apply(img, e, cx) || crate::stage3d::apply(img, e, cx) || crate::movavi_fx::apply(img, e, cx) {
         return;
     }
     // effects with a GPU implementation: evaluated parameters + CPU reference (`gpufx`)

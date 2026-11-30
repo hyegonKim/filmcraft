@@ -8,8 +8,11 @@
 //! - **FastTrack HD Proxy & Preview Cache Manager** + Aspect-Ratio Mismatch detector
 //! - **`.mepx` / `.mpack` Engine Commands**: `movavi.inspectPack`, `movavi.importProject`, `movavi.exportProject`
 
+use filmcraft_geom::Vec2;
 use filmcraft_interchange::{ExportOptions, ImportOptions, movavi};
-use filmcraft_project::ItemId;
+use filmcraft_project::graphic::{ensure_layer_uids, new_text_layer};
+use filmcraft_project::{ClipId, ItemId, Label, Marker, MarkerId, MarkerKind, Track, TrackId, TrackItem, TrackKind, Transition, TransitionAlign, TransitionId};
+use filmcraft_time::{Tick, TimeRange};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -37,21 +40,36 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             "montage.build",
             "Montage Wizard…",
             &["Sequence"],
-            r#"{"theme":str?,"clipDurations":[n]?,"beats":[n]?,"musicDuration":n?,"fitToMusic":bool?,"introText":str?,"outroText":str?}"#,
+            r#"{"theme":str?,"clipDurations":[n]?,"beats":[n]?,"musicDuration":n?,"fitToMusic":bool?,"introText":str?,"outroText":str?,"applyToTimeline":bool?}"#,
             always,
             cmd_montage_build,
         ),
-        query("audio.detectBeats", "Detect Audio Beats", r#"{"samples":[n]?,"sampleRate":n?,"minBpm":n?,"maxBpm":n?}"#, cmd_detect_beats),
+        spec(
+            "audio.detectBeats",
+            "Detect Audio Beats",
+            &[],
+            r#"{"samples":[n]?,"sampleRate":n?,"minBpm":n?,"maxBpm":n?,"addMarkers":bool?}"#,
+            always,
+            cmd_detect_beats,
+        ),
         spec(
             "edit.removeSilence",
             "Remove Silence…",
             &["Sequence"],
-            r#"{"samples":[n]?,"sampleRate":n?,"thresholdDb":n?,"minSilenceMs":n?,"paddingMs":n?}"#,
+            r#"{"samples":[n]?,"sampleRate":n?,"thresholdDb":n?,"minSilenceMs":n?,"paddingMs":n?,"applyToTimeline":bool?}"#,
             always,
             cmd_remove_silence,
         ),
-        query("clip.detectScenes", "Detect Histogram Scene Cuts", r#"{"threshold":n?,"minSceneFrames":n?}"#, cmd_detect_scenes),
+        spec(
+            "clip.detectScenes",
+            "Detect Histogram Scene Cuts",
+            &[],
+            r#"{"threshold":n?,"minSceneFrames":n?,"addMarkers":bool?,"splitClips":bool?}"#,
+            always,
+            cmd_detect_scenes,
+        ),
         query("movavi.fastTrackStatus", "FastTrack HD Proxy Status", r#"{"tier":str?,"enabled":bool?}"#, cmd_fasttrack_status),
+        spec("movavi.clearPreviewCache", "Clear FastTrack Preview Cache", &[], "{}", always, cmd_clear_preview_cache),
         query(
             "movavi.checkAspectMismatch",
             "Check Clip Aspect Ratio Mismatch",
@@ -1189,61 +1207,365 @@ fn cmd_montage_themes(_: &mut Session, _: &Value) -> Result<Value> {
     serde_json::to_value(montage_themes()).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+fn extract_sequence_mono_pcm(s: &Session) -> (Vec<f32>, u32) {
+    let Some(seq) = s.active_sequence() else {
+        return (Vec::new(), 48_000);
+    };
+    let sr = seq.settings.sample_rate.clamp(8_000, 192_000);
+    let dur_sec = seq.duration().seconds().clamp(0.0, 600.0);
+    let frames = (dur_sec * f64::from(sr)).round() as usize;
+    if frames == 0 {
+        return (Vec::new(), sr);
+    }
+    let provider = s.media.provider(s.project.clone(), s.services.clone());
+    let mixed = filmcraft_render::audio::mix_sequence(&s.project, seq, 0, frames, &provider);
+    if mixed.channels.is_empty() {
+        return (Vec::new(), sr);
+    }
+    let ch_count = mixed.channels.len() as f32;
+    let n = mixed.channels[0].len();
+    let mut mono = vec![0.0_f32; n];
+    for ch in &mixed.channels {
+        for (dst, &sample) in mono.iter_mut().zip(ch.iter()) {
+            if sample.is_finite() {
+                *dst += sample / ch_count;
+            }
+        }
+    }
+    (mono, mixed.sample_rate.clamp(8_000, 384_000))
+}
+
 fn cmd_montage_build(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "montage.build";
     let theme = match str_p(p, "theme") {
         Some(name) => MontageTheme::from_name(name).ok_or_else(|| bad(CMD, format!("unknown montage theme `{name}`")))?,
         None => MontageTheme::Travel,
     };
-    let clip_durations: Vec<f64> = if let Some(arr) = p.get("clipDurations").and_then(Value::as_array) {
+    let explicit_durs = p.get("clipDurations").and_then(Value::as_array);
+    let clip_durations: Vec<f64> = if let Some(arr) = explicit_durs {
         arr.iter().filter_map(Value::as_f64).filter(|d| d.is_finite() && *d > 0.0).collect()
     } else if let Some(seq) = s.active_sequence() {
-        seq.video_tracks.iter().flat_map(|t| &t.items).map(|it| it.duration.seconds()).filter(|&d| d > 0.0).collect()
+        seq.video_tracks.first().map(|t| t.items.iter().map(|it| it.duration.seconds()).filter(|&d| d > 0.0).collect()).unwrap_or_default()
     } else {
         Vec::new()
     };
-    let beats: Vec<f64> = p.get("beats").and_then(Value::as_array).map(|arr| arr.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+
+    let (beats, auto_music_dur) = if let Some(arr) = p.get("beats").and_then(Value::as_array) {
+        (arr.iter().filter_map(Value::as_f64).collect::<Vec<_>>(), None)
+    } else {
+        let (mono, sr) = extract_sequence_mono_pcm(s);
+        if mono.is_empty() {
+            (Vec::new(), None)
+        } else {
+            let dur = (mono.len() as f64) / f64::from(sr.max(1));
+            let det = detect_audio_beats(&mono, sr, 60.0, 200.0);
+            (det.beat_timestamps_sec, (dur > 0.5).then_some(dur))
+        }
+    };
+
     let input = MontageInput {
         theme,
         clip_durations_sec: clip_durations,
         beat_timestamps_sec: beats,
-        music_duration_sec: f64_p(p, "musicDuration"),
+        music_duration_sec: f64_p(p, "musicDuration").or(auto_music_dur),
         fit_to_music: bool_p(p, "fitToMusic").unwrap_or(true),
         intro_text: str_p(p, "introText").map(str::to_string),
         outro_text: str_p(p, "outroText").map(str::to_string),
     };
     let plan = build_montage_plan(&input);
-    serde_json::to_value(&plan).map_err(|e| EngineError::Other(e.to_string()))
+    let should_apply = bool_p(p, "applyToTimeline").unwrap_or(explicit_durs.is_none() && s.active_sequence().is_some());
+    let (mut applied, mut transitions_added, mut titles_added) = (false, 0usize, 0usize);
+    if should_apply
+        && !plan.clips.is_empty()
+        && let Some(seq_id) = s.state.active_sequence
+    {
+        let (tr_cnt, ti_cnt) = apply_montage_plan_to_sequence(s, seq_id, &plan)?;
+        applied = true;
+        transitions_added = tr_cnt;
+        titles_added = ti_cnt;
+    }
+
+    let mut out = serde_json::to_value(&plan).map_err(|e| EngineError::Other(e.to_string()))?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("appliedToTimeline".into(), json!(applied));
+        obj.insert("transitionsAdded".into(), json!(transitions_added));
+        obj.insert("titlesAdded".into(), json!(titles_added));
+    }
+    Ok(out)
 }
 
-fn cmd_detect_beats(_: &mut Session, p: &Value) -> Result<Value> {
-    let samples: Vec<f32> =
-        p.get("samples").and_then(Value::as_array).map(|arr| arr.iter().filter_map(Value::as_f64).map(|v| v as f32).collect()).unwrap_or_default();
-    let sr = u64_p(p, "sampleRate").unwrap_or(48_000).clamp(8_000, 384_000) as u32;
+fn apply_montage_plan_to_sequence(s: &mut Session, seq_id: ItemId, plan: &MontagePlan) -> Result<(usize, usize)> {
+    s.edit("Montage Wizard", |proj, _| {
+        let (w, h, rate) = {
+            let seq = proj.sequence(seq_id).ok_or(EngineError::NoSequence)?;
+            (seq.settings.width, seq.settings.height, seq.settings.frame_rate)
+        };
+        let fd = rate.frame_duration();
+        let mut trans_ids = Vec::new();
+        for _ in 0..plan.clips.len() {
+            trans_ids.push(TransitionId(proj.alloc_id()));
+        }
+
+        let mut title_items: Vec<TrackItem> = Vec::new();
+        let font_sz = (f64::from(h.max(240)) * 0.065).clamp(24.0, 120.0);
+        let center_pos = Vec2::new(f64::from(w) * 0.5, f64::from(h) * 0.5);
+        for (title_text, start_sec, dur_sec) in
+            [plan.intro_title.as_ref().map(|(txt, dur)| (txt.as_str(), 0.0, *dur)), plan.outro_title.as_ref().map(|(txt, st, dur)| (txt.as_str(), *st, *dur))]
+                .into_iter()
+                .flatten()
+        {
+            let src = crate::graphics::graphic_source(proj, w, h, rate);
+            let t_start = rate.snap(Tick::from_seconds_f64(start_sec));
+            let t_dur = rate.snap_nearest(Tick::from_seconds_f64(dur_sec)).max(fd);
+            if let Some(mut ti) = proj.make_track_item(src, TrackKind::Video, t_start, TimeRange::new(Tick::ZERO, t_dur), rate) {
+                ti.name = title_text.to_string();
+                ti.effects.push(new_text_layer(title_text, center_pos, font_sz));
+                ensure_layer_uids(&mut ti.effects);
+                for eff in &mut ti.effects {
+                    filmcraft_project::resolve_auto_points(eff, (w, h), (w, h));
+                }
+                title_items.push(ti);
+            }
+        }
+        let v2_track_id = TrackId(proj.alloc_id());
+
+        let seq = proj.sequence_mut(seq_id).ok_or(EngineError::NoSequence)?;
+        let mut transitions_added = 0usize;
+        if let Some(v1) = seq.video_tracks.first_mut()
+            && !v1.locked
+        {
+            let count = v1.items.len().min(plan.clips.len());
+            v1.items.truncate(count);
+            for (it, slot) in v1.items.iter_mut().zip(plan.clips.iter()) {
+                it.start = rate.snap(Tick::from_seconds_f64(slot.timeline_start_sec));
+                it.duration = rate.snap_nearest(Tick::from_seconds_f64(slot.duration_sec)).max(fd);
+                it.source_in = rate.snap(Tick::from_seconds_f64(slot.source_in_sec)).max(Tick::ZERO);
+            }
+            v1.sort();
+            v1.transitions.clear();
+            if let Some(tdef) = filmcraft_project::find_effect(plan.theme.transition_effect) {
+                let want_tdur = rate.snap_nearest(Tick::from_seconds_f64(plan.theme.transition_duration_sec)).max(fd);
+                for pair_idx in 1..v1.items.len() {
+                    let left = &v1.items[pair_idx - 1];
+                    let right = &v1.items[pair_idx];
+                    if left.end() == right.start {
+                        let tdur = want_tdur.min(left.duration).min(right.duration);
+                        if tdur >= fd {
+                            let half = Tick(tdur.0 / 2);
+                            v1.transitions.push(Transition {
+                                id: trans_ids[pair_idx],
+                                effect: tdef.instance(),
+                                start: (right.start - half).max(Tick::ZERO),
+                                duration: tdur,
+                                from: Some(left.id),
+                                to: Some(right.id),
+                                align: TransitionAlign::CenterAtCut,
+                                reverse: false,
+                            });
+                            transitions_added += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(trim_sec) = plan.music_trim_duration_sec
+            && let Some(a1) = seq.audio_tracks.first_mut()
+            && !a1.locked
+        {
+            let max_end = rate.snap_nearest(Tick::from_seconds_f64(trim_sec.max(plan.total_duration_sec))).max(fd);
+            a1.items.retain_mut(|it| {
+                if it.start >= max_end {
+                    return false;
+                }
+                if it.end() > max_end {
+                    it.duration = (max_end - it.start).max(fd);
+                }
+                true
+            });
+            a1.transitions.clear();
+        }
+
+        let titles_added = title_items.len();
+        if !title_items.is_empty() {
+            if seq.video_tracks.len() < 2 {
+                seq.video_tracks.push(Track::new(v2_track_id, TrackKind::Video, "Video 2".into()));
+            }
+            if let Some(v2) = seq.video_tracks.get_mut(1)
+                && !v2.locked
+            {
+                for ti in title_items {
+                    let rng = ti.range();
+                    v2.items.retain(|existing| !existing.range().overlaps(&rng));
+                    v2.items.push(ti);
+                }
+                v2.sort();
+            }
+        }
+        Ok((transitions_added, titles_added))
+    })
+}
+
+fn cmd_detect_beats(s: &mut Session, p: &Value) -> Result<Value> {
+    let explicit = p.get("samples").and_then(Value::as_array);
+    let (samples, sr) = if let Some(arr) = explicit {
+        let pcm: Vec<f32> = arr.iter().filter_map(Value::as_f64).map(|v| v as f32).collect();
+        let rate = u64_p(p, "sampleRate").unwrap_or(48_000).clamp(8_000, 384_000) as u32;
+        (pcm, rate)
+    } else {
+        extract_sequence_mono_pcm(s)
+    };
     let min_bpm = f64_p(p, "minBpm").unwrap_or(60.0);
     let max_bpm = f64_p(p, "maxBpm").unwrap_or(200.0);
     let res = detect_audio_beats(&samples, sr, min_bpm, max_bpm);
-    serde_json::to_value(&res).map_err(|e| EngineError::Other(e.to_string()))
+
+    let add_markers = bool_p(p, "addMarkers").unwrap_or(explicit.is_none() && s.active_sequence().is_some());
+    let mut markers_added = 0usize;
+    if add_markers
+        && !res.beat_timestamps_sec.is_empty()
+        && let Some(seq_id) = s.state.active_sequence
+    {
+        markers_added = s.edit("Detect Audio Beats", |proj, _| {
+            let mut ids = Vec::with_capacity(res.beat_timestamps_sec.len());
+            for _ in 0..res.beat_timestamps_sec.len() {
+                ids.push(MarkerId(proj.alloc_id()));
+            }
+            let seq = proj.sequence_mut(seq_id).ok_or(EngineError::NoSequence)?;
+            let rate = seq.settings.frame_rate;
+            for (idx, (&beat_sec, mid)) in res.beat_timestamps_sec.iter().zip(ids).enumerate() {
+                seq.markers.push(Marker {
+                    url: String::new(),
+                    author: String::new(),
+                    custom_color: None,
+                    id: mid,
+                    start: rate.snap(Tick::from_seconds_f64(beat_sec)).max(Tick::ZERO),
+                    duration: Tick::ZERO,
+                    name: format!("Beat {}", idx + 1),
+                    comment: format!("{:.1} BPM", res.bpm),
+                    kind: MarkerKind::Comment,
+                    color: Label::Mango,
+                });
+            }
+            Ok(res.beat_timestamps_sec.len())
+        })?;
+    }
+
+    let mut out = serde_json::to_value(&res).map_err(|e| EngineError::Other(e.to_string()))?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("markersAdded".into(), json!(markers_added));
+    }
+    Ok(out)
 }
 
-fn cmd_remove_silence(_: &mut Session, p: &Value) -> Result<Value> {
-    let samples: Vec<f32> =
-        p.get("samples").and_then(Value::as_array).map(|arr| arr.iter().filter_map(Value::as_f64).map(|v| v as f32).collect()).unwrap_or_default();
-    let sr = u64_p(p, "sampleRate").unwrap_or(48_000).clamp(8_000, 384_000) as u32;
+fn cmd_remove_silence(s: &mut Session, p: &Value) -> Result<Value> {
+    let explicit = p.get("samples").and_then(Value::as_array);
+    let (samples, sr) = if let Some(arr) = explicit {
+        let pcm: Vec<f32> = arr.iter().filter_map(Value::as_f64).map(|v| v as f32).collect();
+        let rate = u64_p(p, "sampleRate").unwrap_or(48_000).clamp(8_000, 384_000) as u32;
+        (pcm, rate)
+    } else {
+        extract_sequence_mono_pcm(s)
+    };
     let cfg = SilenceRemovalConfig {
         threshold_db: f64_p(p, "thresholdDb").unwrap_or(-38.0),
         min_silence_ms: u64_p(p, "minSilenceMs").unwrap_or(350).clamp(20, 60_000) as u32,
         padding_ms: u64_p(p, "paddingMs").unwrap_or(60).clamp(0, 5_000) as u32,
     };
     let plan = detect_non_silent_segments(&samples, sr, cfg);
-    serde_json::to_value(&plan).map_err(|e| EngineError::Other(e.to_string()))
+    let apply_tl = bool_p(p, "applyToTimeline").unwrap_or(explicit.is_none() && s.active_sequence().is_some());
+    let (mut applied, mut v_clips, mut a_clips) = (false, 0usize, 0usize);
+    if apply_tl
+        && !plan.keep_segments.is_empty()
+        && plan.removed_silence_sec > 0.001
+        && let Some(seq_id) = s.state.active_sequence
+    {
+        let (vc, ac) = ripple_slice_sequence_to_segments(s, seq_id, &plan.keep_segments)?;
+        applied = true;
+        v_clips = vc;
+        a_clips = ac;
+    }
+
+    let mut out = serde_json::to_value(&plan).map_err(|e| EngineError::Other(e.to_string()))?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("appliedToTimeline".into(), json!(applied));
+        obj.insert("resultingVideoClips".into(), json!(v_clips));
+        obj.insert("resultingAudioClips".into(), json!(a_clips));
+    }
+    Ok(out)
+}
+
+fn ripple_slice_sequence_to_segments(s: &mut Session, seq_id: ItemId, segments: &[KeepSegment]) -> Result<(usize, usize)> {
+    s.edit("Remove Silence", |proj, _| {
+        let rate = proj.sequence(seq_id).ok_or(EngineError::NoSequence)?.settings.frame_rate;
+        let fd = rate.frame_duration();
+        let windows: Vec<(Tick, Tick, Tick)> = segments
+            .iter()
+            .map(|seg| {
+                let ws = rate.snap(Tick::from_seconds_f64(seg.source_in_sec)).max(Tick::ZERO);
+                let we = rate.snap(Tick::from_seconds_f64(seg.source_out_sec)).max(ws);
+                let dst = rate.snap(Tick::from_seconds_f64(seg.timeline_start_sec)).max(Tick::ZERO);
+                (ws, we, dst)
+            })
+            .filter(|(ws, we, _)| *we > *ws)
+            .collect();
+
+        // Pre-allocate upper bound of fresh ClipIds before borrowing sequence mutably
+        let upper_ids = {
+            let seq = proj.sequence(seq_id).ok_or(EngineError::NoSequence)?;
+            let orig_items: usize = seq.video_tracks.iter().chain(seq.audio_tracks.iter()).map(|t| t.items.len()).sum();
+            orig_items.saturating_mul(windows.len().max(1))
+        };
+        let mut id_pool: Vec<ClipId> = (0..upper_ids).map(|_| ClipId(proj.alloc_id())).collect();
+
+        let seq = proj.sequence_mut(seq_id).ok_or(EngineError::NoSequence)?;
+        let slice_track = |tr: &mut Track, pool: &mut Vec<ClipId>| -> usize {
+            if tr.locked || tr.items.is_empty() {
+                return tr.items.len();
+            }
+            let old_items = std::mem::take(&mut tr.items);
+            let mut next_items = Vec::new();
+            for &(ws, we, dst_base) in &windows {
+                for orig in &old_items {
+                    let ov_s = orig.start.max(ws);
+                    let ov_e = orig.end().min(we);
+                    if ov_e - ov_s < fd {
+                        continue;
+                    }
+                    let mut piece = orig.clone();
+                    if let Some(cid) = pool.pop() {
+                        piece.id = cid;
+                    }
+                    let src_advance = Tick(((ov_s - orig.start).0 as f64 * orig.speed.abs()).round() as i64);
+                    piece.source_in = (orig.source_in + src_advance).max(Tick::ZERO);
+                    piece.start = dst_base + (ov_s - ws);
+                    piece.duration = ov_e - ov_s;
+                    next_items.push(piece);
+                }
+            }
+            tr.items = next_items;
+            tr.transitions.clear();
+            tr.sort();
+            tr.items.len()
+        };
+
+        let mut v_total = 0usize;
+        for tr in &mut seq.video_tracks {
+            v_total += slice_track(tr, &mut id_pool);
+        }
+        let mut a_total = 0usize;
+        for tr in &mut seq.audio_tracks {
+            a_total += slice_track(tr, &mut id_pool);
+        }
+        Ok((v_total, a_total))
+    })
 }
 
 fn cmd_detect_scenes(s: &mut Session, p: &Value) -> Result<Value> {
     let threshold = f64_p(p, "threshold").unwrap_or(0.32);
     let min_frames = u64_p(p, "minSceneFrames").unwrap_or(6).clamp(1, 600) as usize;
+    let explicit = p.get("framesRgba").and_then(Value::as_array);
     let mut raw_frames: Vec<(Vec<u8>, u32, u32)> = Vec::new();
-    if let Some(arr) = p.get("framesRgba").and_then(Value::as_array) {
+    let fps = if let Some(arr) = explicit {
         for fval in arr.iter().take(2048) {
             let w = fval.get("width").and_then(Value::as_u64).unwrap_or(4) as u32;
             let h = fval.get("height").and_then(Value::as_u64).unwrap_or(4) as u32;
@@ -1252,11 +1574,107 @@ fn cmd_detect_scenes(s: &mut Session, p: &Value) -> Result<Value> {
                 raw_frames.push((bytes, w, h));
             }
         }
-    }
-    let fps = f64_p(p, "fps").unwrap_or_else(|| s.active_sequence().map_or(30.0, |q| q.settings.frame_rate.as_f64()));
+        f64_p(p, "fps").unwrap_or_else(|| s.active_sequence().map_or(30.0, |q| q.settings.frame_rate.as_f64()))
+    } else if let Some(seq) = s.active_sequence() {
+        let rate = seq.settings.frame_rate;
+        let fd = rate.frame_duration().0.max(1);
+        let total_frames = ((seq.duration().0 / fd) as usize).min(600);
+        for fi in 0..total_frames {
+            let tick = Tick(fi as i64 * fd);
+            if let Some(img) = s.render_program_at(0.125, tick)
+                && img.w > 0
+                && img.h > 0
+            {
+                raw_frames.push((img.over_black_rgba8(), img.w as u32, img.h as u32));
+            }
+        }
+        rate.as_f64()
+    } else {
+        f64_p(p, "fps").unwrap_or(30.0)
+    };
+
     let refs: Vec<(&[u8], u32, u32)> = raw_frames.iter().map(|(b, w, h)| (b.as_slice(), *w, *h)).collect();
     let cuts = detect_histogram_scene_cuts(&refs, fps, threshold, min_frames);
-    Ok(json!({ "cuts": cuts, "count": cuts.len() }))
+
+    let add_markers = bool_p(p, "addMarkers").unwrap_or(explicit.is_none() && s.active_sequence().is_some());
+    let split_clips = bool_p(p, "splitClips").unwrap_or(false);
+    let (mut markers_added, mut splits_applied) = (0usize, 0usize);
+    if (add_markers || split_clips)
+        && !cuts.is_empty()
+        && let Some(seq_id) = s.state.active_sequence
+    {
+        let (mc, sc) = apply_scene_cuts_to_sequence(s, seq_id, &cuts, add_markers, split_clips)?;
+        markers_added = mc;
+        splits_applied = sc;
+    }
+
+    Ok(json!({
+        "cuts": cuts,
+        "count": cuts.len(),
+        "markersAdded": markers_added,
+        "splitsApplied": splits_applied,
+    }))
+}
+
+fn apply_scene_cuts_to_sequence(s: &mut Session, seq_id: ItemId, cuts: &[SceneBoundary], add_markers: bool, split_clips: bool) -> Result<(usize, usize)> {
+    s.edit("Detect Scene Cuts", |proj, _| {
+        let marker_ids: Vec<MarkerId> = (0..cuts.len()).map(|_| MarkerId(proj.alloc_id())).collect();
+        let split_ids: Vec<ClipId> = (0..cuts.len().saturating_mul(4)).map(|_| ClipId(proj.alloc_id())).collect();
+        let mut split_pool = split_ids;
+        let seq = proj.sequence_mut(seq_id).ok_or(EngineError::NoSequence)?;
+        let rate = seq.settings.frame_rate;
+        let fd = rate.frame_duration();
+
+        let mut m_cnt = 0usize;
+        if add_markers {
+            for (idx, (cut, mid)) in cuts.iter().zip(marker_ids).enumerate() {
+                seq.markers.push(Marker {
+                    url: String::new(),
+                    author: String::new(),
+                    custom_color: None,
+                    id: mid,
+                    start: rate.snap(Tick::from_seconds_f64(cut.timestamp_sec)).max(Tick::ZERO),
+                    duration: Tick::ZERO,
+                    name: format!("Scene {}", idx + 1),
+                    comment: format!("Frame {} (score {:.2})", cut.frame_index, cut.score),
+                    kind: MarkerKind::Segmentation,
+                    color: Label::Caribbean,
+                });
+                m_cnt += 1;
+            }
+        }
+
+        let mut s_cnt = 0usize;
+        if split_clips
+            && let Some(v1) = seq.video_tracks.first_mut()
+            && !v1.locked
+        {
+            for cut in cuts {
+                let cut_tick = rate.snap(Tick::from_seconds_f64(cut.timestamp_sec));
+                if let Some(pos) = v1.items.iter().position(|it| cut_tick >= it.start + fd && cut_tick <= it.end() - fd)
+                    && let Some(new_id) = split_pool.pop()
+                {
+                    let left_dur = cut_tick - v1.items[pos].start;
+                    let right_dur = v1.items[pos].end() - cut_tick;
+                    let mut right = v1.items[pos].clone();
+                    right.id = new_id;
+                    right.start = cut_tick;
+                    right.duration = right_dur;
+                    right.source_in += Tick((left_dur.0 as f64 * right.speed.abs()).round() as i64);
+                    v1.items[pos].duration = left_dur;
+                    v1.items.insert(pos + 1, right);
+                    s_cnt += 1;
+                }
+            }
+            v1.sort();
+        }
+        Ok((m_cnt, s_cnt))
+    })
+}
+
+fn cmd_clear_preview_cache(s: &mut Session, _: &Value) -> Result<Value> {
+    let deleted = s.previews.delete(None);
+    Ok(json!({ "deletedFiles": deleted }))
 }
 
 fn cmd_fasttrack_status(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1399,5 +1817,65 @@ mod tests {
         // Aspect mismatch check
         let notice = detect_aspect_mismatch(1080, 1920, 1920, 1080).expect("9:16 in 16:9 mismatch");
         assert!(notice.is_vertical_in_landscape);
+    }
+
+    #[test]
+    fn session_montage_silence_beats_scenes_and_preview_cache_mutate_and_undo() {
+        let mut s = Session::default();
+        s.execute("file.openDemoProject", json!({})).expect("open demo");
+        let before = s.project.to_json();
+
+        // 1. Montage Wizard mutates V1 clips, adds transitions + V2 intro/outro graphic titles, and undoes cleanly
+        let m_res = s
+            .execute("montage.build", json!({"theme": "Cinematic", "introText": "Opening", "outroText": "Credits", "fitToMusic": false}))
+            .expect("montage.build");
+        assert_eq!(m_res["appliedToTimeline"], true);
+        assert!(m_res["titlesAdded"].as_u64().unwrap_or(0) >= 2);
+        assert!(s.active_sequence().expect("seq").video_tracks.len() >= 2);
+        s.execute("edit.undo", json!({})).expect("undo montage");
+        assert_eq!(s.project.to_json(), before);
+
+        // 2. Beat detection with `addMarkers: true` inserts Beat markers onto sequence and undoes cleanly
+        let sr = 16_000u32;
+        let mut pulse = vec![0.0_f64; (sr as usize) * 4];
+        for beat in 0..7 {
+            let st = beat * 8_000 + 400;
+            for k in 0..200 {
+                if st + k < pulse.len() {
+                    pulse[st + k] = 0.85;
+                }
+            }
+        }
+        let b_res = s.execute("audio.detectBeats", json!({"samples": pulse, "sampleRate": sr, "addMarkers": true})).expect("detectBeats with markers");
+        assert!(b_res["markersAdded"].as_u64().unwrap_or(0) >= 5);
+        assert!(s.active_sequence().expect("seq").markers.iter().any(|m| m.name.starts_with("Beat ")));
+        s.execute("edit.undo", json!({})).expect("undo beats");
+        assert_eq!(s.project.to_json(), before);
+
+        // 3. Remove Silence with `applyToTimeline: true` slices & ripple-compacts tracks and undoes cleanly
+        let mut speech = vec![0.0_f64; 30_000];
+        for v in &mut speech[1_000..8_000] {
+            *v = 0.5;
+        }
+        for v in &mut speech[20_000..28_000] {
+            *v = 0.5;
+        }
+        let orig_dur = s.active_sequence().expect("seq").duration();
+        let sil_res = s
+            .execute("edit.removeSilence", json!({"samples": speech, "sampleRate": 10_000, "thresholdDb": -30.0, "minSilenceMs": 400, "applyToTimeline": true}))
+            .expect("removeSilence on timeline");
+        assert_eq!(sil_res["appliedToTimeline"], true);
+        assert!(s.active_sequence().expect("seq").duration() < orig_dur);
+        s.execute("edit.undo", json!({})).expect("undo silence removal");
+        assert_eq!(s.project.to_json(), before);
+
+        // 4. Scene detection on live rendered demo sequence + Clear Preview Cache
+        let sc_res = s.execute("clip.detectScenes", json!({"threshold": 0.25, "minSceneFrames": 2, "splitClips": true})).expect("detectScenes");
+        assert!(sc_res.get("count").is_some());
+        if sc_res["markersAdded"].as_u64().unwrap_or(0) > 0 || sc_res["splitsApplied"].as_u64().unwrap_or(0) > 0 {
+            s.execute("edit.undo", json!({})).expect("undo scene cuts");
+        }
+        let cache_res = s.execute("movavi.clearPreviewCache", json!({})).expect("clearPreviewCache");
+        assert!(cache_res.get("deletedFiles").is_some());
     }
 }

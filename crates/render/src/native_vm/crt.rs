@@ -20,7 +20,7 @@ const PSEUDO_HEAP: u64 = 0x0000_0000_0003_0010;
 pub struct ThunkCallCtx<'a> {
     pub arch: GuestArch,
     pub os: GuestOs,
-    pub args: [u64; 8],
+    pub args: [u64; 12],
     pub fargs: [f64; 4],
     pub mem: &'a mut PagedMemory,
 }
@@ -328,7 +328,7 @@ impl GuestVm {
         res
     }
 
-    pub(crate) fn dispatch_thunk(&mut self, thunk_idx: u32, args: [u64; 8], fargs: [f64; 4], handler: &mut dyn HostCallbackHandler) -> Result<ThunkOutcome> {
+    pub(crate) fn dispatch_thunk(&mut self, thunk_idx: u32, args: [u64; 12], fargs: [f64; 4], handler: &mut dyn HostCallbackHandler) -> Result<ThunkOutcome> {
         let binding = self.thunks.get(thunk_idx as usize).cloned().ok_or_else(|| PluginHostError::CpuTrap(format!("unregistered thunk index {thunk_idx}")))?;
         let outcome = match binding {
             ThunkBinding::HostCallback(cb_id) => self.invoke_host_thunk_bridge(cb_id, args, fargs, handler)?,
@@ -378,7 +378,7 @@ impl GuestVm {
         }
     }
 
-    fn invoke_host_thunk_bridge(&mut self, cb_id: u32, args: [u64; 8], fargs: [f64; 4], handler: &mut dyn HostCallbackHandler) -> Result<ThunkOutcome> {
+    fn invoke_host_thunk_bridge(&mut self, cb_id: u32, args: [u64; 12], fargs: [f64; 4], handler: &mut dyn HostCallbackHandler) -> Result<ThunkOutcome> {
         let mut scratch_mem = PagedMemory::new(64);
         std::mem::swap(&mut self.mem, &mut scratch_mem);
         let mut ctx = ThunkCallCtx { arch: self.arch, os: self.os, args, fargs, mem: &mut scratch_mem };
@@ -466,7 +466,7 @@ impl GuestVm {
         Ok(loc)
     }
 
-    fn exec_crt_shim(&mut self, name: &str, args: [u64; 8], fargs: [f64; 4]) -> Result<ThunkOutcome> {
+    fn exec_crt_shim(&mut self, name: &str, args: [u64; 12], fargs: [f64; 4]) -> Result<ThunkOutcome> {
         if let Some(m) = exec_math_shim(name, fargs) {
             return Ok(m);
         }
@@ -753,7 +753,7 @@ impl GuestVm {
         }
     }
 
-    fn exec_adobe_and_os_shim(&mut self, name: &str, args: [u64; 8], fargs: [f64; 4]) -> Result<ThunkOutcome> {
+    fn exec_adobe_and_os_shim(&mut self, name: &str, args: [u64; 12], fargs: [f64; 4]) -> Result<ThunkOutcome> {
         match name {
             // MSVCP140 C++ standard library shims
             "??0_Lockit@std@@QEAA@H@Z" | "??0_Lockit@std@@QEAA@XZ" => Ok(ThunkOutcome::Int(args[0])),
@@ -915,7 +915,7 @@ impl GuestVm {
         }
     }
 
-    fn exec_win32_os_shim(&mut self, name: &str, args: [u64; 8]) -> Result<ThunkOutcome> {
+    fn exec_win32_os_shim(&mut self, name: &str, args: [u64; 12]) -> Result<ThunkOutcome> {
         match name {
             // Win32 USER32 / GDI32 / ADVAPI32 / OLE32 headless runtime shims
             "GetActiveWindow" | "GetDesktopWindow" | "GetForegroundWindow" | "GetParent" | "GetDlgItem" => Ok(ThunkOutcome::Int(PSEUDO_HWND)),

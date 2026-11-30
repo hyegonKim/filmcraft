@@ -170,6 +170,10 @@ impl X64Cpu {
                     vm.mem.read_u64(rsp + 0x30).unwrap_or(0),
                     vm.mem.read_u64(rsp + 0x38).unwrap_or(0),
                     vm.mem.read_u64(rsp + 0x40).unwrap_or(0),
+                    vm.mem.read_u64(rsp + 0x48).unwrap_or(0),
+                    vm.mem.read_u64(rsp + 0x50).unwrap_or(0),
+                    vm.mem.read_u64(rsp + 0x58).unwrap_or(0),
+                    vm.mem.read_u64(rsp + 0x60).unwrap_or(0),
                 ];
                 let fargs = [
                     f64::from_bits(self.xmm[0] as u64),
@@ -189,6 +193,10 @@ impl X64Cpu {
                     self.gpr[9],
                     vm.mem.read_u64(rsp + 8).unwrap_or(0),
                     vm.mem.read_u64(rsp + 16).unwrap_or(0),
+                    vm.mem.read_u64(rsp + 24).unwrap_or(0),
+                    vm.mem.read_u64(rsp + 32).unwrap_or(0),
+                    vm.mem.read_u64(rsp + 40).unwrap_or(0),
+                    vm.mem.read_u64(rsp + 48).unwrap_or(0),
                 ];
                 let fargs = [
                     f64::from_bits(self.xmm[0] as u64),

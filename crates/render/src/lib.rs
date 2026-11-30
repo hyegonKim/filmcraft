@@ -25,6 +25,7 @@ pub mod lumetri_presets;
 pub mod luts;
 pub mod mask;
 pub mod mixer;
+pub mod movavi_fx;
 pub mod multicam;
 pub mod native_adobe;
 pub mod native_vm;
@@ -52,7 +53,8 @@ pub use blend::Blend;
 pub use image::Image;
 pub use native_adobe::{
     AudioDllSummary, Frei0rParamSpec, Frei0rPluginSummary, NativeAdobePluginSummary, SynthFilterSpec, VideoExtDllSummary, inspect_frei0r_binary,
-    inspect_native_adobe_plugin, inspect_native_audio_dll, inspect_video_ext_dll, is_frei0r_binary, process_native_audio_dll, render_frei0r_transition,
+    inspect_native_adobe_plugin, inspect_native_audio_dll, inspect_video_ext_dll, is_frei0r_binary, is_vapoursynth_binary, process_native_audio_dll,
+    render_frei0r_transition, render_vapoursynth_filter,
 };
 
 /// Resolves project items to media sources (the engine owns the media pool).

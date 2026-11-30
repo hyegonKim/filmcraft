@@ -13,7 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use filmcraft_engine::Session;
-use filmcraft_engine::movavi_editor::{ProxyTier, detect_aspect_mismatch};
+use filmcraft_engine::movavi_converter::{SmartFitInput, compute_smart_fit, converter_presets};
+use filmcraft_engine::movavi_editor::{ProxyTier, detect_aspect_mismatch, montage_themes};
 use filmcraft_engine::project::{ItemId, ItemKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -65,6 +66,28 @@ pub struct MovaviUi {
     pub montage_theme: String,
     /// Human-readable summary of the most recent Quick Movavi Action.
     pub last_action_summary: String,
+    /// Whether the interactive Movavi Suite Studio dialog is open.
+    pub studio_open: bool,
+    /// Active tab in Movavi Suite Studio (`0 = Montage`, `1 = Converter`, `2 = Capture`).
+    pub studio_tab: u8,
+    /// Montage Wizard: fit clip durations to sequence audio beats.
+    pub montage_fit_to_music: bool,
+    /// Montage Wizard: optional opening title card text.
+    pub montage_intro_text: String,
+    /// Montage Wizard: optional closing title card text.
+    pub montage_outro_text: String,
+    /// Selected Converter profile id in Movavi Suite Studio.
+    pub converter_preset_id: String,
+    /// Smart Fit target file size in MB (`1..=500`).
+    pub smart_fit_target_mb: u32,
+    /// Screen Capture Overlays: cursor halo radius in px.
+    pub capture_halo_radius_px: u32,
+    /// Screen Capture Overlays: draw Movavi tapered Shaped Arrow.
+    pub capture_show_arrow: bool,
+    /// Screen Capture Overlays: numbered step callout badge (`0` = off).
+    pub capture_step_badge: u32,
+    /// Screen Capture Overlays: keystroke HUD label (e.g. `"Ctrl+Shift+S"`).
+    pub capture_keystroke: String,
 }
 
 impl Default for MovaviUi {
@@ -82,6 +105,17 @@ impl Default for MovaviUi {
             superspeed_trim_enabled: false,
             montage_theme: "travel".into(),
             last_action_summary: String::new(),
+            studio_open: false,
+            studio_tab: 0,
+            montage_fit_to_music: true,
+            montage_intro_text: String::new(),
+            montage_outro_text: String::new(),
+            converter_preset_id: "mp4_h264_1080p".into(),
+            smart_fit_target_mb: 25,
+            capture_halo_radius_px: 28,
+            capture_show_arrow: false,
+            capture_step_badge: 0,
+            capture_keystroke: String::new(),
         }
     }
 }
@@ -185,6 +219,8 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
         "movavi.aspectMismatch.inspect" => Some(inspect_aspect_mismatch_cmd(app, params)),
         "movavi.aspectMismatch.verticalFix" => Some(vertical_fix_cmd(app, params)),
         "movavi.aspectMismatch.changeTo9x16" => Some(change_sequence_9x16_cmd(app, params)),
+        "movavi.quick.openStudio" => Some(Ok(open_studio_cmd(app, params))),
+        "movavi.quick.clearPreviewCache" => Some(clear_preview_cache_cmd(app)),
         "movavi.quick.montageWizard" => Some(run_quick_montage(app, params)),
         "movavi.quick.removeSilence" => Some(run_quick_remove_silence(app, params)),
         "movavi.quick.detectBeats" => Some(run_quick_detect_beats(app, params)),
@@ -370,6 +406,263 @@ fn run_quick_fasttrack(app: &mut FilmcraftApp, params: &Value) -> Result<Value, 
     Ok(status)
 }
 
+fn open_studio_cmd(app: &mut FilmcraftApp, params: &Value) -> Value {
+    let open = params.get("open").and_then(Value::as_bool).unwrap_or(true);
+    if let Some(tab) = params.get("tab").and_then(Value::as_u64) {
+        app.ui.movavi.studio_tab = (tab.min(2)) as u8;
+    }
+    app.ui.movavi.studio_open = open;
+    json!({ "studioOpen": open, "tab": app.ui.movavi.studio_tab })
+}
+
+fn clear_preview_cache_cmd(app: &mut FilmcraftApp) -> Result<Value, String> {
+    let res = app.session.execute("movavi.clearPreviewCache", json!({})).map_err(|e| e.to_string())?;
+    let deleted = res["deletedFiles"].as_u64().unwrap_or(0);
+    let summary = tlf!("Cleared {n} FastTrack preview file(s)", n = deleted);
+    app.ui.movavi.last_action_summary = summary.clone();
+    app.ui.status = summary;
+    Ok(res)
+}
+
+/// Interactive 3-tab **Movavi Suite Studio** modal window (`Montage Wizard`, `SuperSpeed & Smart Fit`,
+/// `Screen Capture & Overlays`). Closed by default (`app.ui.movavi.studio_open == false`).
+pub fn show_studio(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if !app.ui.movavi.studio_open {
+        return;
+    }
+    let mut open = app.ui.movavi.studio_open;
+    let mut close_clicked = false;
+    egui::Window::new(tl!("Movavi Suite Studio"))
+        .id(egui::Id::unique("Movavi Suite Studio"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(crate::widgets::dialog_center(ctx))
+        .show(ctx, |ui| {
+            ui.set_min_width(460.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut app.ui.movavi.studio_tab, 0, tl!("Montage Wizard"));
+                ui.selectable_value(&mut app.ui.movavi.studio_tab, 1, tl!("SuperSpeed & Smart Fit"));
+                ui.selectable_value(&mut app.ui.movavi.studio_tab, 2, tl!("Capture & Overlays"));
+            });
+            ui.separator();
+            match app.ui.movavi.studio_tab {
+                0 => show_montage_tab(app, ui),
+                1 => show_converter_tab(app, ui),
+                _ => show_capture_tab(app, ui),
+            }
+            if !app.ui.movavi.last_action_summary.is_empty() {
+                ui.add_space(6.0);
+                ui.weak(&app.ui.movavi.last_action_summary);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(tl!("Close")).clicked() {
+                    close_clicked = true;
+                }
+            });
+        });
+    if crate::widgets::escape_closes(ctx) || close_clicked {
+        open = false;
+    }
+    app.ui.movavi.studio_open = open;
+}
+
+fn show_montage_tab(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+    let themes = montage_themes();
+    let cur_label = themes.iter().find(|t| t.id.eq_ignore_ascii_case(&app.ui.movavi.montage_theme)).map_or("Travel", |t| t.label);
+    egui::Grid::new("movavi-montage-grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+        ui.label(tl!("Theme:"));
+        craft_ui::ComboBox::from_id_salt("movavi-studio-theme").selected_text(cur_label).width(240.0).show_ui(ui, |ui| {
+            for th in &themes {
+                let text = format!("{} ({})", th.label, th.color_preset);
+                if ui.selectable_label(app.ui.movavi.montage_theme.eq_ignore_ascii_case(th.id), text).clicked() {
+                    app.ui.movavi.montage_theme = th.id.to_string();
+                }
+            }
+        });
+        ui.end_row();
+        ui.label(tl!("Intro Title:"));
+        ui.text_edit_singleline(&mut app.ui.movavi.montage_intro_text);
+        ui.end_row();
+        ui.label(tl!("Outro Title:"));
+        ui.text_edit_singleline(&mut app.ui.movavi.montage_outro_text);
+        ui.end_row();
+    });
+    ui.add_space(4.0);
+    ui.checkbox(&mut app.ui.movavi.montage_fit_to_music, tl!("Fit Pacing to Sequence Audio Beats"));
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let build_btn = egui::Button::new(egui::RichText::new(tl!("Build Montage on Timeline")).color(egui::Color32::WHITE)).fill(app.tokens.accent);
+        if ui.add(build_btn).clicked() {
+            let mut p = json!({
+                "theme": app.ui.movavi.montage_theme,
+                "fitToMusic": app.ui.movavi.montage_fit_to_music,
+                "applyToTimeline": true,
+            });
+            if !app.ui.movavi.montage_intro_text.trim().is_empty() {
+                p["introText"] = json!(app.ui.movavi.montage_intro_text.trim());
+            }
+            if !app.ui.movavi.montage_outro_text.trim().is_empty() {
+                p["outroText"] = json!(app.ui.movavi.montage_outro_text.trim());
+            }
+            if let Err(e) = run_quick_montage(app, &p) {
+                app.ui.status = e;
+            }
+        }
+        if ui.button(tl!("Detect Beats")).clicked()
+            && let Err(e) = run_quick_detect_beats(app, &json!({ "addMarkers": true }))
+        {
+            app.ui.status = e;
+        }
+        if ui.button(tl!("Remove Silence")).clicked()
+            && let Err(e) = run_quick_remove_silence(app, &json!({ "applyToTimeline": true }))
+        {
+            app.ui.status = e;
+        }
+    });
+}
+
+fn show_converter_tab(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+    let presets = converter_presets();
+    let selected_name = presets.iter().find(|p| p.id == app.ui.movavi.converter_preset_id).map_or("MP4 H.264 — Full HD 1080p", |p| p.name);
+    egui::Grid::new("movavi-converter-grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+        ui.label(tl!("Device / Social Preset:"));
+        craft_ui::ComboBox::from_id_salt("movavi-studio-preset").selected_text(selected_name).width(270.0).show_ui(ui, |ui| {
+            for pr in &presets {
+                if ui.selectable_label(app.ui.movavi.converter_preset_id == pr.id, pr.name).clicked() {
+                    app.ui.movavi.converter_preset_id = pr.id.to_string();
+                }
+            }
+        });
+        ui.end_row();
+        ui.label(tl!("Smart Fit Target Size:"));
+        let mut mb = app.ui.movavi.smart_fit_target_mb.clamp(1, 500);
+        ui.add(egui::Slider::new(&mut mb, 1..=500).suffix(" MB"));
+        app.ui.movavi.smart_fit_target_mb = mb;
+        ui.end_row();
+    });
+
+    let (dur_sec, seq_w, seq_h, fps) = app
+        .session
+        .active_sequence()
+        .map_or((60.0, 1920, 1080, 30.0), |q| (q.duration().seconds().max(5.0), q.settings.width, q.settings.height, q.settings.frame_rate.as_f64()));
+    let fit = compute_smart_fit(&SmartFitInput {
+        duration_sec: dur_sec,
+        width: seq_w,
+        height: seq_h,
+        fps,
+        audio_kbps: 160,
+        target_size_mb: f64::from(app.ui.movavi.smart_fit_target_mb),
+    });
+    ui.add_space(4.0);
+    ui.label(tlf!(
+        "Smart Fit: {vkbps} kbps video + {akbps} kbps audio ({bpp} bpp)",
+        vkbps = fit.video_kbps,
+        akbps = fit.audio_kbps,
+        bpp = format!("{:.3}", fit.bits_per_pixel),
+    ));
+    if let Some((dw, dh)) = fit.recommended_downscale {
+        ui.weak(tlf!("Recommended resolution for target size: {w}x{h}", w = dw, h = dh));
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let mut ss = app.ui.movavi.superspeed_trim_enabled;
+        if ui.checkbox(&mut ss, tl!("SuperSpeed Lossless Trim")).changed() {
+            let _ = toggle_superspeed(app, &json!({ "on": ss }));
+        }
+        if ui.button(tl!("FastTrack HD Proxy")).clicked()
+            && let Err(e) = run_quick_fasttrack(app, &json!({}))
+        {
+            app.ui.status = e;
+        }
+        if ui.button(tl!("Clear FastTrack Preview Cache")).clicked()
+            && let Err(e) = clear_preview_cache_cmd(app)
+        {
+            app.ui.status = e;
+        }
+    });
+}
+
+fn show_capture_tab(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+    egui::Grid::new("movavi-capture-grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+        ui.label(tl!("Cursor Halo Radius:"));
+        let mut rad = app.ui.movavi.capture_halo_radius_px.min(160);
+        ui.add(egui::Slider::new(&mut rad, 0..=120).suffix(" px"));
+        app.ui.movavi.capture_halo_radius_px = rad;
+        ui.end_row();
+        ui.label(tl!("Step Badge Number:"));
+        let mut step_n = app.ui.movavi.capture_step_badge.min(99);
+        ui.add(egui::Slider::new(&mut step_n, 0..=20));
+        app.ui.movavi.capture_step_badge = step_n;
+        ui.end_row();
+        ui.label(tl!("Keystroke HUD:"));
+        ui.text_edit_singleline(&mut app.ui.movavi.capture_keystroke);
+        ui.end_row();
+    });
+    ui.add_space(4.0);
+    ui.checkbox(&mut app.ui.movavi.capture_show_arrow, tl!("Show Shaped Arrow"));
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui.button(tl!("Apply Capture Overlays")).clicked()
+            && let Err(e) = apply_capture_overlays_to_selected_clip(app)
+        {
+            app.ui.status = e;
+        }
+        if ui.button(tl!("Highlight & Conceal")).clicked()
+            && let Some(clip) = first_target_video_clip(app)
+            && let Err(e) = app.session.execute("effects.apply", json!({ "clips": [clip], "effect": "highlight_conceal" }))
+        {
+            app.ui.status = e.to_string();
+        }
+        if ui.button(tl!("Vertical Video Backdrop")).clicked()
+            && let Some(clip) = first_target_video_clip(app)
+            && let Err(e) = app.session.execute("effects.apply", json!({ "clips": [clip], "effect": "vertical_backdrop" }))
+        {
+            app.ui.status = e.to_string();
+        }
+    });
+}
+
+fn first_target_video_clip(app: &FilmcraftApp) -> Option<u64> {
+    let seq = app.session.active_sequence()?;
+    app.session
+        .state
+        .selection
+        .iter()
+        .copied()
+        .find(|cid| seq.find_item(*cid).is_some_and(|(tid, _)| seq.track(tid).is_some_and(|t| t.kind == filmcraft_engine::project::TrackKind::Video)))
+        .map(|c| c.0)
+        .or_else(|| seq.video_tracks.first()?.items.first().map(|it| it.id.0))
+}
+
+fn apply_capture_overlays_to_selected_clip(app: &mut FilmcraftApp) -> Result<(), String> {
+    let clip = first_target_video_clip(app).ok_or("select or place a video clip in the timeline first")?;
+    app.session.execute("effects.apply", json!({ "clips": [clip], "effect": "capture_overlays" })).map_err(|e| e.to_string())?;
+    let _ = app.session.execute(
+        "effects.setParam",
+        json!({ "clip": clip, "effect": "capture_overlays", "param": "halo_radius", "value": f64::from(app.ui.movavi.capture_halo_radius_px) }),
+    );
+    let _ = app
+        .session
+        .execute("effects.setParam", json!({ "clip": clip, "effect": "capture_overlays", "param": "show_arrow", "value": app.ui.movavi.capture_show_arrow }));
+    let _ = app.session.execute(
+        "effects.setParam",
+        json!({ "clip": clip, "effect": "capture_overlays", "param": "step_badge", "value": f64::from(app.ui.movavi.capture_step_badge) }),
+    );
+    if !app.ui.movavi.capture_keystroke.trim().is_empty() {
+        let _ = app.session.execute(
+            "effects.setParam",
+            json!({ "clip": clip, "effect": "capture_overlays", "param": "keystroke", "value": app.ui.movavi.capture_keystroke.trim() }),
+        );
+    }
+    let summary = tl!("Applied Screen Capture Overlays to clip").to_string();
+    app.ui.movavi.last_action_summary = summary.clone();
+    app.ui.status = summary;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +759,17 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(silence["keepSegments"].as_array().unwrap().len(), 2);
+
+        // Movavi Suite Studio dialog opens and renders all 3 tabs cleanly in headless egui
+        let opened = route(&mut app, "movavi.quick.openStudio", &json!({ "open": true, "tab": 0 })).unwrap().unwrap();
+        assert_eq!(opened["studioOpen"], json!(true));
+        let ctx = egui::Context::default();
+        for tab in 0..=2u8 {
+            app.ui.movavi.studio_tab = tab;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| show_studio(&mut app, ui.ctx()));
+            out.textures_delta.clear();
+        }
+        apply_capture_overlays_to_selected_clip(&mut app).expect("apply capture_overlays onto V1 clip");
+        assert!(app.session.active_sequence().unwrap().video_tracks[0].items[0].effects.iter().any(|e| e.effect == "capture_overlays"));
     }
 }

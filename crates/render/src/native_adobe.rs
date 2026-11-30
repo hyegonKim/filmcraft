@@ -156,6 +156,18 @@ pub fn is_frei0r_binary(bytes: &[u8], file_hint: Option<&str>) -> bool {
     })
 }
 
+/// Whether `bytes` (or `file_hint`) identifies a VapourSynth R4 (`VapourSynthPluginInit2`) C/C++ video filter DLL.
+pub fn is_vapoursynth_binary(bytes: &[u8], file_hint: Option<&str>) -> bool {
+    if let Ok(desc) = inspect_plugin_binary(bytes, file_hint) {
+        return desc.plugin_format == PluginFormat::VapourSynth
+            || desc.exported_symbols.iter().any(|s| s == "VapourSynthPluginInit2" || s == "_VapourSynthPluginInit2");
+    }
+    file_hint.is_some_and(|h| {
+        let lower = h.trim().to_ascii_lowercase();
+        lower.ends_with(".vpydll") || lower.contains("vapoursynth")
+    })
+}
+
 fn is_openfx_binary(bytes: &[u8], file_hint: Option<&str>) -> bool {
     if let Ok(desc) = inspect_plugin_binary(bytes, file_hint) {
         if desc.plugin_format == PluginFormat::OpenFx || desc.exported_symbols.iter().any(|s| s == "OfxGetPlugin" || s == "_OfxGetPlugin") {
@@ -172,8 +184,8 @@ fn is_openfx_binary(bytes: &[u8], file_hint: Option<&str>) -> bool {
     false
 }
 
-/// Static + `PF_Cmd_PARAMS_SETUP` / OpenFX `DescribeInContext` / Frei0r `f0r_get_plugin_info`
-/// inspection summary for a `.prm`, `.aex`, `.ofx`, or `Frei0r` C/C++ binary video plug-in.
+/// Static + `PF_Cmd_PARAMS_SETUP` / OpenFX `DescribeInContext` / Frei0r `f0r_get_plugin_info` /
+/// VapourSynth `VapourSynthPluginInit2` inspection summary for a C/C++ binary video plug-in.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeAdobePluginSummary {
@@ -188,11 +200,14 @@ pub struct NativeAdobePluginSummary {
     pub ae_params: Vec<AeParamSpec>,
 }
 
-/// Validates and inspects a compiled `.prm`, `.aex`, OpenFX `.ofx`, or Frei0r C/C++ binary plug-in
-/// on any target platform.
+/// Validates and inspects a compiled `.prm`, `.aex`, OpenFX `.ofx`, Frei0r, or VapourSynth R4 C/C++
+/// binary plug-in on any target platform.
 pub fn inspect_native_adobe_plugin(bytes: &[u8], file_hint: Option<&str>) -> Result<NativeAdobePluginSummary, String> {
     if is_frei0r_binary(bytes, file_hint) {
         return inspect_frei0r_plugin(bytes, file_hint);
+    }
+    if is_vapoursynth_binary(bytes, file_hint) {
+        return inspect_vapoursynth_plugin(bytes, file_hint);
     }
     if is_openfx_binary(bytes, file_hint) {
         return inspect_openfx_plugin(bytes, file_hint);
@@ -288,6 +303,69 @@ pub fn inspect_frei0r_binary(bytes: &[u8], file_hint: Option<&str>) -> Result<Fr
 pub fn inspect_video_ext_dll(bytes: &[u8], file_hint: Option<&str>) -> Result<VideoExtDllSummary, String> {
     let host = VideoExtDllHost::from_bytes(bytes.to_vec(), file_hint, Limits::default()).map_err(|e| e.to_string())?;
     Ok(host.summary().clone())
+}
+
+fn inspect_vapoursynth_plugin(bytes: &[u8], file_hint: Option<&str>) -> Result<NativeAdobePluginSummary, String> {
+    let host = VideoExtDllHost::from_bytes(bytes.to_vec(), file_hint, Limits::default()).map_err(|e| e.to_string())?;
+    let sum = host.summary();
+    let first_fn = sum.registered_filters.first();
+    let name = if !sum.description.trim().is_empty() {
+        sum.description.trim().to_string()
+    } else if let Some(f) = first_fn {
+        format!("{}.{}", sum.plugin_namespace, f.name)
+    } else {
+        "VapourSynth Filter".to_string()
+    };
+    let mut ui_params = Vec::new();
+    if let Some(f) = first_fn {
+        for (idx, part) in f.args.split(';').enumerate() {
+            let Some((pname, ptype)) = part.split_once(':') else { continue };
+            let pname = pname.trim();
+            if pname.is_empty() || matches!(pname, "clip" | "clips" | "src" | "input") {
+                continue;
+            }
+            let pt = ptype.trim().to_ascii_lowercase();
+            if pt.starts_with("int") || pt.starts_with("float") {
+                let kind = if pt.starts_with("int") {
+                    DctlParamKind::Int { default: 1, min: 0, max: 100, step: 1 }
+                } else {
+                    DctlParamKind::Float { default: 1.0, min: 0.0, max: 100.0, step: 0.1 }
+                };
+                ui_params.push(DctlUiParam { name: sanitize_ident(pname, idx), label: pname.to_string(), kind });
+            }
+        }
+    }
+    Ok(NativeAdobePluginSummary {
+        name,
+        category: "VapourSynth Plug-ins".to_string(),
+        match_name: sum.identifier.clone(),
+        kind: PluginKind::OpenFxVideo,
+        arch: sum.arch,
+        guest_os: sum.guest_os,
+        entrypoint_symbol: "VapourSynthPluginInit2".to_string(),
+        ui_params,
+        ae_params: Vec::new(),
+    })
+}
+
+/// Renders a single frame through a compiled 64-bit VapourSynth R4 (`VapourSynthPluginInit2` + `VSAPI` v4)
+/// C/C++ filter DLL inside the Zero-JIT pure-Rust VM.
+pub fn render_vapoursynth_filter(
+    bytes: &[u8],
+    file_hint: Option<&str>,
+    filter_name: Option<&str>,
+    img: &Image,
+    frame_num: i32,
+    param_values: &BTreeMap<String, f64>,
+) -> Result<Image, String> {
+    let w = img.w.max(1);
+    let h = img.h.max(1);
+    let host = VideoExtDllHost::from_bytes(bytes.to_vec(), file_hint, Limits::default()).map_err(|e| e.to_string())?;
+    let rgba_in = image_to_srgb_frame(img, w, h).ok_or_else(|| "failed to convert source frame for VapourSynth".to_string())?;
+    let out_frame = host.render_filter(filter_name, &rgba_in, frame_num.max(0), param_values).map_err(|e| e.to_string())?;
+    let mut out_img = img.clone();
+    blend_srgb_frame_into_image(&mut out_img, &out_frame, 1.0);
+    Ok(out_img)
 }
 
 /// Validates and inspects a compiled C/C++ `.clap`, `.vst3`, `LADSPA` (`ladspa_descriptor`), or
@@ -562,11 +640,38 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let Some((bytes, hint)) = resolve_effect_binary(e, cx) else { return };
     if is_frei0r_binary(&bytes, Some(&hint)) {
         apply_frei0r(img, e, cx, &bytes, &hint, mix);
+    } else if is_vapoursynth_binary(&bytes, Some(&hint)) {
+        apply_vapoursynth(img, e, cx, &bytes, &hint, mix);
     } else if is_openfx_binary(&bytes, Some(&hint)) {
         apply_openfx_linear(img, e, cx, &bytes, &hint, mix);
     } else {
         apply_ae_prm(img, e, cx, &bytes, &hint, mix);
     }
+}
+
+fn apply_vapoursynth(img: &mut Image, e: &EffectInstance, cx: &FxCtx, bytes: &[u8], hint: &str, mix: f32) {
+    let Ok(host) = VideoExtDllHost::from_bytes(bytes.to_vec(), Some(hint), Limits::default()) else { return };
+    let Some(rgba_in) = image_to_srgb_frame(img, img.w, img.h) else { return };
+    let mut pmap = BTreeMap::new();
+    if let Some(first_fn) = host.summary().registered_filters.first() {
+        let mut slot = 0usize;
+        for part in first_fn.args.split(';') {
+            let Some((pname, ptype)) = part.split_once(':') else { continue };
+            let pname = pname.trim();
+            if pname.is_empty() || matches!(pname, "clip" | "clips" | "src" | "input") {
+                continue;
+            }
+            let pt = ptype.trim().to_ascii_lowercase();
+            if pt.starts_with("int") || pt.starts_with("float") {
+                pmap.insert(pname.to_string(), read_slot_or(e, cx, slot, 1.0));
+                slot += 1;
+            }
+        }
+    }
+    let fps = if cx.frame_rate.is_finite() && cx.frame_rate > 0.0 { cx.frame_rate } else { 24.0 };
+    let frame_idx = (cx.seconds.max(0.0) * fps).round() as i32;
+    let Ok(out_frame) = host.render_filter(None, &rgba_in, frame_idx, &pmap) else { return };
+    blend_srgb_frame_into_image(img, &out_frame, mix);
 }
 
 fn image_to_srgb_frame(img: &Image, target_w: usize, target_h: usize) -> Option<RgbaFrame> {
@@ -1606,23 +1711,72 @@ mod tests {
         put_str(&mut data, 0x30B0, "clip:vnode;strength:float:opt;");
         put_str(&mut data, 0x30F0, "clip:vnode;");
 
+        let mut text = vec![0u8; 0x0200];
+
+        // 0x1000: VapourSynthPluginInit2(VSPlugin* plugin [rcx], const VSPLUGINAPI* vspapi [rdx])
         let mut vs = CodeAsm::new(0x1000);
         vs.emit(&[0x48, 0x83, 0xEC, 0x48]); // sub rsp, 0x48
+        vs.emit(&[0x48, 0x89, 0x4C, 0x24, 0x30]); // save plugin [rcx]
         vs.emit(&[0x48, 0x89, 0x54, 0x24, 0x38]); // save vspapi [rdx]
+        vs.emit(&[0x48, 0x89, 0x4C, 0x24, 0x28]); // [rsp+0x28] = plugin (arg 6 of configPlugin)
+        vs.emit(&[0xC7, 0x44, 0x24, 0x20, 0, 0, 4, 0]); // [rsp+0x20] = vsVersion 0x40000
         vs.emit_rip(&[0x48, 0x8D, 0x0D], 0x3000); // id
         vs.emit_rip(&[0x48, 0x8D, 0x15], 0x3030); // namespace
         vs.emit_rip(&[0x4C, 0x8D, 0x05], 0x3050); // description
         vs.emit(&[0x41, 0xB9, 1, 0, 0, 0]); // pluginVersion = 1
         vs.emit(&[0x48, 0x8B, 0x44, 0x24, 0x38, 0xFF, 0x50, 0x08]); // call vspapi->configPlugin
 
+        vs.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // [rsp+0x20] = functionData = NULL
+        vs.emit(&[0x48, 0x8B, 0x44, 0x24, 0x30, 0x48, 0x89, 0x44, 0x24, 0x28]); // [rsp+0x28] = plugin
         vs.emit_rip(&[0x48, 0x8D, 0x0D], 0x3090); // "TemporalClean"
         vs.emit_rip(&[0x48, 0x8D, 0x15], 0x30B0); // args
         vs.emit_rip(&[0x4C, 0x8D, 0x05], 0x30F0); // returnType
-        vs.emit(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
+        vs.emit_rip(&[0x4C, 0x8D, 0x0D], 0x1080); // r9 = argsFunc (0x1080)
         vs.emit(&[0x48, 0x8B, 0x44, 0x24, 0x38, 0xFF, 0x50, 0x10]); // call vspapi->registerFunction
         vs.emit(&[0x48, 0x83, 0xC4, 0x48, 0xC3]);
+        text[0x00..vs.buf.len()].copy_from_slice(&vs.buf);
 
-        build_multi_export_pe64(&[("VapourSynthPluginInit2", 0x1000)], &vs.buf, &data)
+        // 0x1080: argsFunc(in [rcx], out [rdx], userData [r8], core [r9], vsapi [rsp+0x28])
+        let mut af = CodeAsm::new(0x1080);
+        af.emit(&[0x48, 0x83, 0xEC, 0x58]); // sub rsp, 0x58 -> vsapi at [rsp + 0x80]
+        af.emit(&[0x4C, 0x8B, 0x94, 0x24, 0x80, 0x00, 0x00, 0x00]); // mov r10, [rsp + 0x80] (vsapi)
+        af.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // filterMode = fmParallel (0)
+        af.emit(&[0x48, 0xC7, 0x44, 0x24, 0x28, 0, 0, 0, 0]); // deps = NULL
+        af.emit(&[0x48, 0xC7, 0x44, 0x24, 0x30, 0, 0, 0, 0]); // numDeps = 0
+        af.emit(&[0x48, 0xC7, 0x44, 0x24, 0x38, 0xFE, 0xCA, 0, 0]); // instanceData = 0xCAFE
+        af.emit(&[0x4C, 0x89, 0x4C, 0x24, 0x40]); // [rsp+0x40] = core (r9)
+        af.emit(&[0x31, 0xC9, 0x31, 0xD2]); // name=NULL, vi=NULL
+        af.emit_rip(&[0x4C, 0x8D, 0x05], 0x10E0); // r8 = getFrame (0x10E0)
+        af.emit(&[0x45, 0x31, 0xC9]); // r9 = free = NULL
+        af.emit(&[0x41, 0xFF, 0x52, 0x08]); // call [r10 + 8] (createVideoFilter2)
+        af.emit(&[0x48, 0x83, 0xC4, 0x58, 0xC3]);
+        text[0x80..0x80 + af.buf.len()].copy_from_slice(&af.buf);
+
+        // 0x10E0: getFrame(n [ecx], ar [edx], inst [r8], frameData [r9], frameCtx [rsp+0x28], core [rsp+0x30], vsapi [rsp+0x38])
+        let mut gf = CodeAsm::new(0x10E0);
+        gf.emit(&[0x53, 0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0xEC, 0x20]); // +0x38 stack delta -> frameCtx@0x60, core@0x68, vsapi@0x70
+        gf.emit(&[0x4C, 0x8B, 0x64, 0x24, 0x70]); // mov r12, [rsp + 0x70] (vsapi)
+        gf.emit(&[0xBA, 0x01, 0x00, 0x00, 0x70]); // mov edx, 0x7000_0001 (SRC_NODE_HANDLE)
+        gf.emit(&[0x4C, 0x8B, 0x44, 0x24, 0x60]); // mov r8, [rsp + 0x60] (frameCtx)
+        gf.emit(&[0x41, 0xFF, 0x94, 0x24, 0x30, 0x01, 0x00, 0x00]); // call [r12 + 0x130] (getFrameFilter)
+        gf.emit(&[0x48, 0x89, 0xC1]); // mov rcx, rax (src_frame)
+        gf.emit(&[0x48, 0x8B, 0x54, 0x24, 0x68]); // mov rdx, [rsp + 0x68] (core)
+        gf.emit(&[0x41, 0xFF, 0x94, 0x24, 0x90, 0x00, 0x00, 0x00]); // call [r12 + 0x90] (copyFrame)
+        gf.emit(&[0x49, 0x89, 0xC5]); // mov r13, rax (dst_frame)
+        gf.emit(&[0x31, 0xDB]); // xor ebx, ebx (plane = 0)
+        let pl_loop = gf.buf.len();
+        gf.emit(&[0x4C, 0x89, 0xE9]); // mov rcx, r13 (dst_frame)
+        gf.emit(&[0x89, 0xDA]); // mov edx, ebx (plane)
+        gf.emit(&[0x41, 0xFF, 0x94, 0x24, 0xB8, 0x00, 0x00, 0x00]); // call [r12 + 0xB8] (getWritePtr)
+        gf.emit(&[0x80, 0x30, 0xFF]); // xor byte ptr [rax], 0xFF (invert R, G, B of pixel 0!)
+        gf.emit(&[0xFF, 0xC3, 0x83, 0xFB, 0x03, 0x72]);
+        let back = (pl_loop as isize - (gf.buf.len() as isize + 1)) as i8;
+        gf.emit(&[back as u8]);
+        gf.emit(&[0x4C, 0x89, 0xE8]); // mov rax, r13
+        gf.emit(&[0x48, 0x83, 0xC4, 0x20, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3]);
+        text[0xE0..0xE0 + gf.buf.len()].copy_from_slice(&gf.buf);
+
+        build_multi_export_pe64(&[("VapourSynthPluginInit2", 0x1000)], &text, &data)
     }
 
     fn build_ladspa_gain_pe64() -> Vec<u8> {
@@ -1762,7 +1916,7 @@ mod tests {
 
     #[test]
     fn vapoursynth_movavi_module_and_ladspa_audio_inspect_and_execute() {
-        // 1. VapourSynth R4 `VapourSynthPluginInit2`
+        // 1. VapourSynth R4 `VapourSynthPluginInit2` + end-to-end planar RGB24 pixel rendering
         let vs_bin = build_vapoursynth_pe64();
         let vs_sum = super::inspect_video_ext_dll(&vs_bin, Some("acdenoise.dll")).expect("inspect VapourSynth");
         assert_eq!(vs_sum.plugin_format, PluginFormat::VapourSynth);
@@ -1770,6 +1924,12 @@ mod tests {
         assert_eq!(vs_sum.plugin_namespace, "acdenoise");
         assert_eq!(vs_sum.registered_filters.len(), 1);
         assert_eq!(vs_sum.registered_filters[0].name, "TemporalClean");
+
+        let vs_in = Image::filled(2, 1, [0.02, 0.1, 0.8, 1.0]);
+        let vs_out = super::render_vapoursynth_filter(&vs_bin, Some("acdenoise.dll"), Some("TemporalClean"), &vs_in, 0, &std::collections::BTreeMap::new())
+            .expect("render VapourSynth R4 filter");
+        let p0 = vs_out.get(0, 0);
+        assert!(p0[0] > 0.6 && p0[2] < 0.05, "VapourSynth R4 inverted pixel 0 in linear space: {p0:?}");
 
         // 2. Movavi C++ RTTI Module (`MovaviModule`)
         let mut movavi_data = Vec::new();

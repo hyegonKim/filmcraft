@@ -7,6 +7,7 @@
 //! - **Subtitle Offset/Charset Sync** (`.srt`/`.vtt` ms timestamp shift + BOM/UTF-8/UTF-16/CP1252 normalization)
 //! - **Watch Folder Automation Rule Matcher** (`match_watch_folder_rules`)
 
+use filmcraft_project::{decode_base64, encode_base64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -34,7 +35,25 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             r#"{"inputContainer":str,"outputContainer":str,"videoCodec":str,"audioCodec":str?,"trimStartSec":n?,"trimEndSec":n?,"rotation":n?,"hasFilters":bool?}"#,
             cmd_superspeed_plan,
         ),
+        query(
+            "converter.losslessRotateMp4",
+            "Losslessly Patch MP4/MOV tkhd Rotation Matrix",
+            r#"{"rotation":n,"path":str?,"outPath":str?,"base64":str?}"#,
+            cmd_lossless_rotate_mp4,
+        ),
+        query(
+            "converter.upscaleFrame",
+            "Edge-Directed 2x/4x RGBA Upscale",
+            r#"{"width":n,"height":n,"scaleFactor":n?,"rgbaBase64":str,"splitRatio":n?}"#,
+            cmd_upscale_frame,
+        ),
         query("converter.syncSubtitles", "Shift & Normalize Subtitles", r#"{"text":str,"offsetMs":n}"#, cmd_sync_subtitles),
+        query(
+            "converter.syncSubtitleFile",
+            "Shift & Normalize Subtitle File on Disk",
+            r#"{"path":str,"outPath":str?,"offsetMs":n,"encodingHint":str?}"#,
+            cmd_sync_subtitle_file,
+        ),
     ]
 }
 
@@ -317,6 +336,87 @@ fn snap_to_preceding_keyframe(t_in: f64, keyframes: &[f64]) -> f64 {
     }
     let best = keyframes.iter().copied().filter(|k| k.is_finite() && *k <= t_in + 1e-4).max_by(|a, b| a.total_cmp(b)).unwrap_or(0.0);
     (best * 1000.0).round() / 1000.0
+}
+
+/// Losslessly patches the ISO/IEC 14496-12 `tkhd` 3×3 display matrix (`moov -> trak -> tkhd`,
+/// both v0 32-bit and v1 64-bit `TrackHeaderBox`es) inside an MP4/MOV byte buffer without
+/// re-encoding a single video or audio packet (`SuperSpeed` zero-re-encode rotation).
+pub fn patch_mp4_tkhd_rotation_bytes(mp4_bytes: &[u8], rotation: RotationDegrees) -> std::result::Result<(Vec<u8>, usize), String> {
+    if mp4_bytes.len() < 16 {
+        return Err("MP4/MOV buffer is shorter than 16 bytes".into());
+    }
+    let mut out = mp4_bytes.to_vec();
+    let matrix = rotation.tkhd_matrix();
+    let mut visual_hits = Vec::new();
+    let mut all_hits = Vec::new();
+    collect_tkhd_matrix_offsets(&out, 0, out.len(), 0, &mut visual_hits, &mut all_hits);
+    let targets = if !visual_hits.is_empty() { &visual_hits } else { &all_hits };
+    if targets.is_empty() {
+        return Err("no ISO-BMFF `moov/trak/tkhd` track header box found in input".into());
+    }
+    for &mat_off in targets {
+        for (idx, &val) in matrix.iter().enumerate() {
+            let pos = mat_off + idx * 4;
+            out[pos..pos + 4].copy_from_slice(&val.to_be_bytes());
+        }
+    }
+    Ok((out, targets.len()))
+}
+
+fn collect_tkhd_matrix_offsets(buf: &[u8], start: usize, end: usize, depth: usize, visual: &mut Vec<usize>, all: &mut Vec<usize>) {
+    if depth > 8 || start >= end || end > buf.len() {
+        return;
+    }
+    let mut pos = start;
+    while pos.saturating_add(8) <= end {
+        let sz32 = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+        let fourcc = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+        let (hdr_len, box_end) = if sz32 == 1 {
+            if pos.saturating_add(16) > end {
+                break;
+            }
+            let mut b8 = [0u8; 8];
+            b8.copy_from_slice(&buf[pos + 8..pos + 16]);
+            let sz64 = usize::try_from(u64::from_be_bytes(b8)).unwrap_or(0);
+            if sz64 < 16 {
+                break;
+            }
+            (16usize, pos.saturating_add(sz64).min(end))
+        } else if sz32 == 0 {
+            (8usize, end)
+        } else if sz32 >= 8 {
+            (8usize, pos.saturating_add(sz32).min(end))
+        } else {
+            break;
+        };
+        let payload = pos + hdr_len;
+        if payload > box_end {
+            break;
+        }
+        match &fourcc {
+            b"moov" | b"trak" => collect_tkhd_matrix_offsets(buf, payload, box_end, depth + 1, visual, all),
+            b"tkhd" if box_end.saturating_sub(payload) >= 84 => {
+                let version = buf[payload];
+                let (mat_rel, dim_rel) = if version == 1 { (52usize, 88usize) } else { (40usize, 76usize) };
+                if payload.saturating_add(dim_rel + 8) <= box_end {
+                    let mat_off = payload + mat_rel;
+                    let w_fixed =
+                        u32::from_be_bytes([buf[payload + dim_rel], buf[payload + dim_rel + 1], buf[payload + dim_rel + 2], buf[payload + dim_rel + 3]]);
+                    let h_fixed =
+                        u32::from_be_bytes([buf[payload + dim_rel + 4], buf[payload + dim_rel + 5], buf[payload + dim_rel + 6], buf[payload + dim_rel + 7]]);
+                    all.push(mat_off);
+                    if w_fixed != 0 || h_fixed != 0 {
+                        visual.push(mat_off);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -629,6 +729,86 @@ fn cmd_sync_subtitles(_: &mut Session, p: &Value) -> Result<Value> {
     let normalized = normalize_subtitle_bytes(text.as_bytes(), None);
     let shifted = shift_subtitle_timestamps(&normalized, offset_ms);
     Ok(json!({ "text": shifted, "offsetMs": offset_ms }))
+}
+
+fn cmd_lossless_rotate_mp4(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "converter.losslessRotateMp4";
+    let deg = p.get("rotation").and_then(Value::as_i64).ok_or_else(|| bad(CMD, "need `rotation` (0, 90, 180, or 270)"))? as i32;
+    let rotation = RotationDegrees::from_degrees(deg).ok_or_else(|| bad(CMD, "`rotation` must be 0, 90, 180, or 270"))?;
+    let src_bytes = if let Some(b64) = str_p(p, "base64") {
+        decode_base64(b64).map_err(|e| bad(CMD, format!("invalid base64: {e}")))?
+    } else if let Some(path) = str_p(p, "path") {
+        s.services.read_file(path).map_err(|e| bad(CMD, format!("cannot read `{path}`: {e}")))?
+    } else {
+        return Err(bad(CMD, "supply `path` or inline `base64` MP4/MOV bytes"));
+    };
+
+    let (patched, track_count) = patch_mp4_tkhd_rotation_bytes(&src_bytes, rotation).map_err(|e| bad(CMD, e))?;
+    if let Some(out_path) = str_p(p, "outPath").or_else(|| str_p(p, "path"))
+        && (str_p(p, "base64").is_none() || str_p(p, "outPath").is_some())
+    {
+        s.services.write_file(out_path, &patched).map_err(|e| bad(CMD, format!("cannot write `{out_path}`: {e}")))?;
+        return Ok(json!({
+            "outPath": out_path,
+            "bytes": patched.len(),
+            "patchedTracks": track_count,
+            "tkhdMatrix": rotation.tkhd_matrix(),
+        }));
+    }
+    Ok(json!({
+        "bytes": patched.len(),
+        "patchedTracks": track_count,
+        "tkhdMatrix": rotation.tkhd_matrix(),
+        "base64": encode_base64(&patched),
+    }))
+}
+
+fn cmd_upscale_frame(_: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "converter.upscaleFrame";
+    let w = u64_p(p, "width").ok_or_else(|| bad(CMD, "need `width`"))? as u32;
+    let h = u64_p(p, "height").ok_or_else(|| bad(CMD, "need `height`"))? as u32;
+    let scale = u64_p(p, "scaleFactor").unwrap_or(2) as u32;
+    let b64 = str_p(p, "rgbaBase64").ok_or_else(|| bad(CMD, "need `rgbaBase64`"))?;
+    let src = decode_base64(b64).map_err(|e| bad(CMD, format!("invalid `rgbaBase64`: {e}")))?;
+    let (ow, oh, upscaled) = upscale_rgba_frame(&src, w, h, scale).map_err(|e| bad(CMD, e))?;
+    let final_rgba = if let Some(split) = f64_p(p, "splitRatio") {
+        // Nearest-neighbor expand `src` to `(ow, oh)` as the "Before" half of the split comparison
+        let mut before = vec![0u8; (ow * oh * 4) as usize];
+        for y in 0..oh {
+            let sy = ((y * h) / oh.max(1)).min(h.saturating_sub(1));
+            for x in 0..ow {
+                let sx = ((x * w) / ow.max(1)).min(w.saturating_sub(1));
+                let si = ((sy * w + sx) * 4) as usize;
+                let di = ((y * ow + x) * 4) as usize;
+                before[di..di + 4].copy_from_slice(&src[si..si + 4]);
+            }
+        }
+        build_split_comparison_frame(&before, &upscaled, ow, oh, split as f32).map_err(|e| bad(CMD, e))?
+    } else {
+        upscaled
+    };
+    Ok(json!({
+        "width": ow,
+        "height": oh,
+        "scaleFactor": scale,
+        "rgbaBase64": encode_base64(&final_rgba),
+    }))
+}
+
+fn cmd_sync_subtitle_file(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "converter.syncSubtitleFile";
+    let path = str_p(p, "path").ok_or_else(|| bad(CMD, "need `path`"))?;
+    let offset_ms = p.get("offsetMs").and_then(Value::as_i64).ok_or_else(|| bad(CMD, "need integer `offsetMs`"))?;
+    let raw = s.services.read_file(path).map_err(|e| bad(CMD, format!("cannot read `{path}`: {e}")))?;
+    let normalized = normalize_subtitle_bytes(&raw, str_p(p, "encodingHint"));
+    let shifted = shift_subtitle_timestamps(&normalized, offset_ms);
+    let out_path = str_p(p, "outPath").unwrap_or(path);
+    s.services.write_file(out_path, shifted.as_bytes()).map_err(|e| bad(CMD, format!("cannot write `{out_path}`: {e}")))?;
+    Ok(json!({
+        "outPath": out_path,
+        "bytes": shifted.len(),
+        "offsetMs": offset_ms,
+    }))
 }
 
 #[cfg(test)]
