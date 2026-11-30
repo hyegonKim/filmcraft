@@ -5,7 +5,20 @@
 
 use std::sync::Arc;
 
+use filmcraft_media::reader::{FileReader, SharedReader, open_reader, read_range};
 use serde_json::{Value, json};
+
+fn open_file(path: &str) -> Result<SharedReader, String> {
+    FileReader::open(std::path::Path::new(path)).map(|r| Arc::new(r) as SharedReader).map_err(|e| format!("{path}: {e}"))
+}
+
+fn from_reader(name: &str, reader: SharedReader) -> filmcraft_media::Result<filmcraft_media::SharedSource> {
+    open_reader(name, reader, &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers())
+}
+
+pub fn open_source(path: &str) -> Result<filmcraft_media::SharedSource, String> {
+    from_reader(path, open_file(path)?).map_err(|e| format!("{path}: {e}"))
+}
 
 fn rate(r: craft_media::mxf::Rational) -> String {
     format!("{}/{}", r.num, r.den)
@@ -153,32 +166,33 @@ pub fn probe(path: &str, image_sequence: bool) -> Result<Value, String> {
         });
         return Ok(v);
     }
-    let bytes: Arc<[u8]> = filmcraft_media::reader::read_regular_file(std::path::Path::new(path)).map_err(|e| format!("{path}: {e}"))?.into();
+    let reader = open_file(path)?;
     let name = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
-    let head = &bytes[..bytes.len().min(70_000)];
+    let head = &read_range(&*reader, 0, reader.len().min(70_000) as usize).map_err(|e| format!("{path}: {e}"))?;
     if craft_media::mxf::sniff(head) {
-        let src = filmcraft_codecs::MxfSource::open(&name, bytes).map_err(|e| format!("{path}: {e}"))?;
+        let src = filmcraft_codecs::MxfSource::open_reader(&name, reader).map_err(|e| format!("{path}: {e}"))?;
         let mut v = serde_json::to_value(filmcraft_media::MediaSource::info(&src)).unwrap_or_default();
         v["mxf"] = mxf_details(&src);
         return Ok(v);
     }
     if filmcraft_codecs::mpeg::sniff(head) {
-        let src = filmcraft_codecs::MpegSource::open(&name, bytes).map_err(|e| format!("{path}: {e}"))?;
+        let src = filmcraft_codecs::MpegSource::open_reader(&name, reader).map_err(|e| format!("{path}: {e}"))?;
         let mut v = serde_json::to_value(filmcraft_media::MediaSource::info(&src)).unwrap_or_default();
         v["mpeg"] = mpeg_details(&src);
         return Ok(v);
     }
     if craft_media::ogg::sniff(head)
-        && let Ok(src) = filmcraft_codecs::OggSource::open(&name, bytes.clone())
+        && let Ok(src) = filmcraft_codecs::OggSource::open_reader(&name, reader.clone())
     {
         let mut v = serde_json::to_value(filmcraft_media::MediaSource::info(&src)).unwrap_or_default();
         v["ogg"] = ogg_details(&src);
         return Ok(v);
     }
-    let src = filmcraft_codecs::open_bytes(&name, bytes.clone()).map_err(|e| format!("{path}: {e}"))?;
+    let src = from_reader(&name, reader.clone()).map_err(|e| format!("{path}: {e}"))?;
     let mut v = serde_json::to_value(src.info()).unwrap_or_default();
     if filmcraft_media::wav::sniff(head)
-        && let Ok(w) = filmcraft_media::wav::WavSource::parse(&name, bytes)
+        && let Ok(bytes) = filmcraft_media::reader::read_regular_file(std::path::Path::new(path))
+        && let Ok(w) = filmcraft_media::wav::WavSource::parse(&name, bytes.into())
         && let Some(tr) = w.time_reference()
     {
         v["bwf"] = json!({"timeReference": tr});

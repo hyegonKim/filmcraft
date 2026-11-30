@@ -439,8 +439,9 @@ fn with_extension(path: &str, settings: &ExportSettings) -> String {
             if e.eq_ignore_ascii_case(ext)
                 || (settings.format == Format::TiffSequence && e.eq_ignore_ascii_case("tiff"))
                 || (settings.format == Format::JpegSequence && e.eq_ignore_ascii_case("jpeg"))
-                || (settings.format == Format::Aac && e.eq_ignore_ascii_case("aac"))
-                || (settings.format == Format::DvRaw && e.eq_ignore_ascii_case("dif")) =>
+                || (settings.format == Format::Wmv && e.eq_ignore_ascii_case("asf"))
+                || (settings.format == Format::DvRaw && e.eq_ignore_ascii_case("dif"))
+                || (settings.format == Format::Aac && e.eq_ignore_ascii_case("aac")) =>
         {
             path.to_string()
         }

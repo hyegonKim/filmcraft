@@ -27,9 +27,17 @@
 //! (docs/adr/0001-platform-ffi.md); this one is safe code.
 
 #[allow(unsafe_code)]
+pub(crate) mod dv;
+#[allow(unsafe_code)]
 mod gpu;
 #[allow(unsafe_code)]
 mod mft;
+#[allow(unsafe_code)]
+pub(crate) mod native_file;
+#[allow(unsafe_code)]
+pub(crate) mod raw_dv;
+#[allow(unsafe_code)]
+mod reader_stream;
 mod stream;
 
 use std::sync::Arc;

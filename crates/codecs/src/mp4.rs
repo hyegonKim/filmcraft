@@ -85,6 +85,10 @@ pub struct Mp4Source {
     file: Mp4File,
     vtrack: Option<usize>,
     video: GopCache,
+    #[cfg(any(unix, windows))]
+    evc: Option<crate::evc::Playback>,
+    #[cfg(any(unix, windows))]
+    lcevc: Option<crate::lcevc::Playback>,
     /// Look frames up by the start of their frame: the video track's timestamp unit is half a frame
     /// or longer and its samples sit on the nominal frame grid ([`crate::gop::snap_coarse_units`]).
     snap: bool,
@@ -274,6 +278,10 @@ impl Mp4Source {
         // files can lack them: indexing `entries[0]` or dividing by the timescale used to panic).
         let playable = |t: &&filmcraft_isobmff::Track, kind| t.kind == kind && !t.samples.is_empty() && !t.entries.is_empty() && t.timescale > 0;
         let vtrack = file.tracks.iter().position(|t| playable(&t, TrackKind::Video));
+        #[cfg(any(unix, windows))]
+        let pair = crate::lcevc::associated(&file.tracks).filter(|&(enhancement, base)| vtrack == Some(enhancement) || vtrack == Some(base));
+        #[cfg(any(unix, windows))]
+        let vtrack = pair.map(|(i, _)| i).or(vtrack);
         // every audio track is a stream (the track count comes from the file: capped)
         let atracks: Vec<usize> =
             file.tracks.iter().enumerate().filter(|(_, t)| playable(t, TrackKind::Audio)).map(|(i, _)| i).take(filmcraft_media::MAX_AUDIO_STREAMS).collect();
@@ -401,16 +409,55 @@ impl Mp4Source {
             })
             .collect();
         snap_to_frame_grid(&mut file, vtrack);
+        #[cfg(any(unix, windows))]
+        let enhancement_offset = pair.map(|(i, _)| file.tracks[i].edit_offset);
         rebase_unedited_video(&mut file, vtrack, &mut audios);
+        #[cfg(any(unix, windows))]
+        if let (Some((i, base)), Some(original)) = (pair, enhancement_offset) {
+            snap_to_frame_grid(&mut file, Some(base));
+            let delta = file.tracks[i].edit_offset.saturating_sub(original);
+            file.tracks[base].edit_offset = file.tracks[base].edit_offset.saturating_add(delta);
+        }
         let snap = vtrack.zip(info.video.as_ref()).is_some_and(|(i, v)| {
             let t = &file.tracks[i];
             crate::gop::snap_coarse_units(t.samples.iter().map(|s| s.pts.saturating_add(t.edit_offset)), 1, i64::from(t.timescale), v.frame_rate)
         });
-        Ok(Self { info, bytes, file, vtrack, video: GopCache::new(explicit_color).with_rotation(rotation).with_crop(aperture), snap, audios })
+        #[cfg(any(unix, windows))]
+        let evc = vtrack
+            .and_then(|i| file.tracks[i].entries.first())
+            .filter(|entry| crate::evc::matches(&entry.codec))
+            .map(|_| crate::evc::Playback::new(rotation, aperture));
+        #[cfg(any(unix, windows))]
+        let lcevc = pair.map(|(i, base)| crate::lcevc::Playback::new(base, &file.tracks[i], rotation, aperture)).transpose()?;
+        Ok(Self {
+            info,
+            bytes,
+            file,
+            vtrack,
+            video: GopCache::new(explicit_color).with_rotation(rotation).with_crop(aperture),
+            snap,
+            audios,
+            #[cfg(any(unix, windows))]
+            evc,
+            #[cfg(any(unix, windows))]
+            lcevc,
+        })
     }
 
     fn read(&self, track: usize, i: usize) -> crate::Result<Vec<u8>> {
         self.file.read_sample(&self.bytes, track, i).map_err(|e| CodecError::Container(e.to_string()))
+    }
+
+    #[cfg(any(unix, windows))]
+    fn external_video_at(&self, track: usize, time: i64) -> Option<crate::Result<(VideoFrame, u8)>> {
+        let color = self.info.video.as_ref().map_or(ColorInfo::REC709, |v| v.color);
+        let video = &self.file.tracks[track];
+        if let Some(lcevc) = &self.lcevc {
+            let base = &self.file.tracks[lcevc.base];
+            let frame = lcevc.frame((video, base), time, color, |b, i| self.read(if b { lcevc.base } else { track }, i));
+            return Some(frame.map(|f| (f, lcevc.rotation)));
+        }
+        self.evc.as_ref().map(|evc| evc.frame(video, time, color, |i| self.read(track, i)).map(|f| (f, evc.rotation)))
     }
 
     fn video_at(&self, t: Tick) -> crate::Result<Arc<VideoFrame>> {
@@ -419,6 +466,11 @@ impl Mp4Source {
         let rate = self.info.video.as_ref().map(|v| v.frame_rate).unwrap_or_default();
         let at = |t: Tick| crate::gop::lookup_time(t, 1, ts, rate, self.snap);
         let late = filmcraft_media::cancel::catch_up().map(|m| at(t - m));
+        #[cfg(any(unix, windows))]
+        if let Some(decoded) = self.external_video_at(ti, at(t)) {
+            let (frame, rotation) = decoded?;
+            return Ok(Arc::new(if rotation == 0 { frame } else { frame.rotated(rotation) }));
+        }
         self.video.frame_late(&Mp4Video { src: self, track: ti }, at(t), late)
     }
 
@@ -518,6 +570,11 @@ impl MediaSource for Mp4Source {
         let rate = self.info.video.as_ref().map(|v| v.frame_rate).unwrap_or_default();
         let at = |t: Tick| crate::gop::lookup_time(t, 1, ts, rate, self.snap);
         let late = filmcraft_media::cancel::catch_up().map(|m| at(t - m));
+        #[cfg(any(unix, windows))]
+        if let Some(decoded) = self.external_video_at(ti, at(t)) {
+            let (frame, rotation) = decoded?;
+            return Ok((Arc::new(frame), rotation));
+        }
         Ok(self.video.frame_late_unturned(&Mp4Video { src: self, track: ti }, at(t), late)?)
     }
 
@@ -725,6 +782,12 @@ pub(crate) fn codec_label(c: &CodecConfig) -> String {
         ),
         CodecConfig::Hevc(_) => "HEVC".into(),
         CodecConfig::Vp9(c) => format!("VP9 (Profile {})", c.profile),
+        CodecConfig::Unknown { fourcc, .. } if matches!(&fourcc.0, b"vvc1" | b"vvi1") => "H.266 (VVC)".into(),
+        CodecConfig::Unknown { fourcc, raw } if fourcc.0 == *b"mp4v" && crate::mpeg4_visual::esds_config(raw).is_some_and(|(object, _)| object == 0x20) => {
+            "MPEG-4 Visual".into()
+        }
+        CodecConfig::Unknown { fourcc, .. } if &fourcc.0 == b"evc1" => "MPEG-5 EVC".into(),
+        CodecConfig::Unknown { fourcc, .. } if &fourcc.0 == b"lvc1" => "MPEG-5 LCEVC".into(),
         CodecConfig::Unknown { fourcc, .. } if fourcc.0 == *b"vp08" => "VP8".into(),
         CodecConfig::Unknown { fourcc, .. } if fourcc.0 == *b"raw " => "Uncompressed RGB".into(),
         CodecConfig::Unknown { fourcc, .. } if fourcc.0 == *b"2vuy" => "Uncompressed YUV 4:2:2".into(),

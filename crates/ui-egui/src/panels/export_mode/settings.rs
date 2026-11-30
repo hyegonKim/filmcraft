@@ -71,17 +71,21 @@ fn combo_tips(
     chosen
 }
 
-/// Why a format cannot be exported on this machine, or None when it can. AV1 has no software
-/// encoder: without a hardware one it is greyed out with the reason, instead of failing at export
-/// time. (H.265 has one, so it is always available.)
+/// Why a format cannot be exported on this host, or None when it can.
 fn unavailable_why(format: Format) -> Option<&'static str> {
     if filmcraft_engine::export::available(format) {
         return None;
     }
-    Some(match format {
-        Format::Av1 => tl!("AV1 needs a hardware encoder; none was found on this machine, and FilmCraft has no software AV1 encoder yet."),
-        _ => tl!("Not supported by FilmCraft's encoders yet"),
-    })
+    if format == Format::Evc {
+        return Some(tl!("Set FILMCRAFT_XEVE to the XEVE encoder executable"));
+    }
+    if format == Format::Lcevc {
+        return Some(tl!("Set FILMCRAFT_LCEVC_ENCODER to the LCEVC ModelEncoder executable"));
+    }
+    if format == Format::Ldac {
+        return Some(tl!("Set FILMCRAFT_LDAC_ENCODER to an LDAC encoder executable"));
+    }
+    Some(tl!("Not supported by FilmCraft's encoders yet"))
 }
 
 fn opts(labels: &[&str]) -> Vec<(String, bool)> {
@@ -314,7 +318,7 @@ pub(super) fn settings_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: R
                 }
             });
             row(ui, &t, tl!("Format"), |ui| {
-                // a format without an encoder here says why: H.265 and AV1 have hardware encoders only
+                // Explain unavailable formats before the user starts an export.
                 let labels: Vec<(String, Option<&str>)> = Format::ALL.iter().map(|f| (f.label().to_string(), unavailable_why(*f))).collect();
                 if let Some(i) = combo_why(ui, &mut reg, "export.format", ex.settings.format.label(), &labels, ui.available_width() - 4.0) {
                     let f = Format::ALL[i];
@@ -341,24 +345,12 @@ pub(super) fn settings_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: R
             ui.add_space(8.0);
             let s = &mut ex.settings;
             if s.has_video() && section(ui, &mut reg, &mut ex.open_sections, "video", tl!("Video"), &t) {
-                if s.format == Format::DvRaw {
-                    row(ui, &t, tl!("Frame Rate"), |ui| {
-                        let rates = [None, Some(FrameRate::FPS_25), Some(FrameRate::FPS_29_97)];
-                        let names = [tl!("Match Source"), "PAL (720 × 576, 25 fps)", "NTSC (720 × 480, 29.97 fps)"];
-                        let current = rates.iter().position(|&rate| rate == s.frame_rate).unwrap_or(0);
-                        if let Some(i) = combo(ui, &mut reg, "export.video.rate", names[current], &opts(&names), 210.0) {
-                            s.frame_rate = rates[i];
-                            s.frame_size = None;
-                            s.pixel_aspect = None;
-                        }
-                    });
-                } else {
-                    video_section(ui, &mut reg, s, &t, seq_w, seq_h, seq_hdr);
-                }
+                video_section(ui, &mut reg, s, &t, seq_w, seq_h, seq_hdr);
             }
             if (s.has_audio()
                 || !s.has_video()
                 || s.format.is_mp4_video()
+                || s.format.is_vpx()
                 || matches!(s.format, Format::ProRes | Format::DnxHr | Format::Apv | Format::Mjpeg | Format::DvRaw)
                 || s.format.is_mxf())
                 && !s.is_image_sequence()
@@ -448,6 +440,19 @@ pub(super) fn settings_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: R
 }
 
 fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &Tokens, seq_w: u32, seq_h: u32, seq_hdr: bool) {
+    if s.format == Format::DvRaw {
+        row(ui, t, tl!("Frame Rate"), |ui| {
+            let rates = [None, Some(FrameRate::FPS_25), Some(FrameRate::FPS_29_97)];
+            let names = [tl!("Match Source"), "PAL (720 × 576, 25 fps)", "NTSC (720 × 480, 29.97 fps)"];
+            let current = rates.iter().position(|&rate| rate == s.frame_rate).unwrap_or(0);
+            if let Some(i) = combo(ui, reg, "export.video.rate", names[current], &opts(&names), 210.0) {
+                s.frame_rate = rates[i];
+                s.frame_size = None;
+                s.pixel_aspect = None;
+            }
+        });
+        return;
+    }
     // frame size
     let mut match_size = s.frame_size.is_none();
     row(ui, t, tl!("Frame Size"), |ui| {
@@ -486,13 +491,17 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
         }
     });
     row(ui, t, tl!("Aspect"), |ui| {
+        if s.format.is_vpx() || matches!(s.format, Format::Av2 | Format::Vvc | Format::Evc | Format::Lcevc) {
+            ui.label(tl!("Square Pixels"));
+            return;
+        }
         let cur = PARS.iter().find(|(_, p)| *p == s.pixel_aspect).map(|(l, _)| l.to_string()).unwrap_or_else(|| tl!("Custom").into());
         let labels: Vec<(String, bool)> = PARS.iter().map(|(l, _)| (l.to_string(), true)).collect();
         if let Some(i) = combo(ui, reg, "export.video.aspect", &cur, &labels, 220.0) {
             s.pixel_aspect = PARS[i].1;
         }
     });
-    if s.format.is_mxf() {
+    if matches!(s.format, Format::MxfOp1a | Format::MxfOpAtom) {
         row(ui, t, tl!("Video Codec"), |ui| {
             let labels: Vec<(String, bool)> = MxfVideoCodec::ALL.iter().map(|c| (c.label().to_string(), true)).collect();
             if let Some(i) = combo(ui, reg, "export.video.mxfCodec", s.mxf_video_codec.label(), &labels, 180.0) {
@@ -513,13 +522,30 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
         }
     }
     match s.video_format() {
+        Format::Vp8 => {
+            row(ui, t, tl!("Target Bitrate"), |ui| {
+                let mut mbps = f64::from(s.bitrate_kbps) / 1000.0;
+                if drag(ui, reg, "export.video.target", &mut mbps, DragOptions { range: 0.1..=800.0, speed: 0.1, suffix: " Mbps", decimals: 1 }) {
+                    s.bitrate_kbps = (mbps * 1000.0).round() as u32;
+                    s.adaptive_bitrate = None;
+                }
+            });
+        }
+        Format::Vp9 | Format::Av2 | Format::Vvc | Format::Evc | Format::Lcevc | Format::Mpeg2 | Format::Mpeg4Visual | Format::JpegXsMxf => {
+            row(ui, t, tl!("Quality"), |ui| {
+                let mut quality = f64::from(s.quality);
+                if drag(ui, reg, "export.video.quality", &mut quality, DragOptions { range: 1.0..=100.0, speed: 1.0, suffix: "", decimals: 0 }) {
+                    s.quality = quality as u8;
+                }
+            });
+        }
         f @ (Format::H264 | Format::Hevc | Format::Av1) => {
             // H.265 and AV1: one profile, level chosen by the encoder
             let hevc = f != Format::H264;
             if hevc {
                 if f == Format::Av1 {
                     row(ui, t, tl!("Profile"), |ui| ui.label(tl!("Main (8-bit)")));
-                    row(ui, t, tl!("Encoder"), |ui| ui.label(tl!("Hardware (AV1 has no software encoder)")));
+                    row(ui, t, tl!("Encoder"), |ui| ui.label("rav1e"));
                 } else {
                     // Main (8-bit 4:2:0), or Main 10 for HDR sequences: a hardware encoder where one takes
                     // the export, else FilmCraft's own; the level is the encoder's choice
@@ -559,8 +585,17 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
             row(ui, t, tl!("Bitrate Encoding"), |ui| {
                 // the H.265 encoders (hardware and ours) have one pass and no constant-quality mode
                 let o = [BitrateMode::Cbr, BitrateMode::Vbr1Pass, BitrateMode::Vbr2Pass, BitrateMode::Crf];
-                let labels: Vec<(String, bool)> =
-                    o.iter().map(|m| (m.label().to_string(), !(hevc && matches!(m, BitrateMode::Vbr2Pass | BitrateMode::Crf)))).collect();
+                let labels: Vec<(String, bool)> = o
+                    .iter()
+                    .map(|m| {
+                        let enabled = match f {
+                            Format::Av1 => *m == BitrateMode::Vbr1Pass,
+                            Format::Hevc => matches!(m, BitrateMode::Vbr1Pass | BitrateMode::Cbr),
+                            _ => true,
+                        };
+                        (m.label().to_string(), enabled)
+                    })
+                    .collect();
                 if let Some(i) = combo(ui, reg, "export.video.bitrateMode", s.bitrate_mode.label(), &labels, 140.0) {
                     s.bitrate_mode = o[i];
                 }
@@ -588,7 +623,7 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
                         s.bitrate_kbps = (mbps * 1000.0).round() as u32;
                     }
                 });
-                if s.bitrate_mode != BitrateMode::Cbr {
+                if f != Format::Av1 && s.bitrate_mode != BitrateMode::Cbr {
                     row(ui, t, tl!("Maximum Bitrate"), |ui| {
                         let mut mbps = s.max_bitrate_kbps.unwrap_or(s.bitrate_kbps * 3 / 2) as f64 / 1000.0;
                         if drag(ui, reg, "export.video.max", &mut mbps, DragOptions { range: 0.1..=1000.0, speed: 0.1, suffix: " Mbps", decimals: 1 }) {
@@ -613,7 +648,6 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
             // The system's hardware encoder where there is one (VideoToolbox on macOS, NVENC on NVIDIA
             // GPUs on Windows, VA-API on Linux); everything it does not take (two-pass, HDR, MXF) and
             // every machine without one keeps the built-in encoder.
-            // H.265 and AV1 have only hardware encoders: choosing the format is the opt-in.
             if !hevc {
                 row(ui, t, "Hardware Encoding", |ui| {
                     let mut on = s.hardware_encoding == HardwareEncoding::Auto;
@@ -691,6 +725,35 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
 }
 
 fn audio_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &Tokens, seq_sr: u32) {
+    if s.format.is_g711() {
+        row(ui, t, tl!("Sample Rate"), |ui| ui.label("8000 Hz"));
+        row(ui, t, tl!("Channels"), |ui| ui.label(tl!("Mono")));
+        row(ui, t, tl!("Audio Bitrate"), |ui| ui.label("64 kbps"));
+        return;
+    }
+    if s.format == Format::Ldac {
+        let rates = [44_100, 48_000, 88_200, 96_000];
+        let rate_labels = rates.map(|rate| (format!("{rate} Hz"), true));
+        let rate = s.audio.sample_rate.unwrap_or(48_000);
+        row(ui, t, tl!("Sample Rate"), |ui| {
+            if let Some(i) = combo(ui, reg, "export.audio.sampleRate", &format!("{rate} Hz"), &rate_labels, 140.0) {
+                s.audio.sample_rate = Some(rates[i]);
+            }
+        });
+        let channels = [tl!("Mono"), tl!("Stereo")];
+        let ch = s.audio.channels.clamp(1, 2);
+        row(ui, t, tl!("Channels"), |ui| {
+            if let Some(i) = combo(ui, reg, "export.audio.channels", channels[ch as usize - 1], &opts(&channels), 140.0) {
+                s.audio.channels = i as u32 + 1;
+            }
+        });
+        return;
+    }
+    let wmv = s.format == Format::Wmv;
+    let dv = s.format.is_dv();
+    let fixed_rate = dv || matches!(s.format, Format::Opus | Format::Lc3);
+    let stereo_max = wmv || fixed_rate || matches!(s.format, Format::Alac | Format::Vorbis | Format::WavPack);
+    let dolby = matches!(s.format, Format::Ac3 | Format::Eac3);
     let audio_only = !s.has_video();
     if !audio_only {
         row(ui, t, "", |ui| check(ui, reg, "export.audio.include", &mut s.include_audio, tl!("Export Audio")));
@@ -698,24 +761,22 @@ fn audio_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
             return;
         }
     }
-    if s.format == Format::DvRaw {
-        row(ui, t, tl!("Audio Format"), |ui| ui.label(tl!("Uncompressed (PCM)")));
-        row(ui, t, tl!("Sample Rate"), |ui| ui.label("48000 Hz"));
-        row(ui, t, tl!("Sample Size"), |ui| ui.label(tl!("16 bit")));
-        row(ui, t, tl!("Channels"), |ui| {
-            let names = [tl!("Mono"), tl!("Stereo")];
-            let current = usize::from(s.audio.channels > 1);
-            if let Some(i) = combo(ui, reg, "export.audio.channels", names[current], &opts(&names), 120.0) {
-                s.audio.channels = [1, 2][i];
-            }
-        });
-        return;
-    }
     row(ui, t, tl!("Audio Format"), |ui| {
-        let fixed = audio_only || s.format.is_mxf();
+        if wmv {
+            ui.label("WMA");
+            return;
+        }
+        let fixed = dv || audio_only || s.format.is_mxf() || s.format.is_vpx() || s.format == Format::Jpeg2000;
         let cur = match s.audio_codec() {
             AudioCodec::Aac => "AAC",
             AudioCodec::Mp3 => "MP3",
+            AudioCodec::Opus => "Opus",
+            AudioCodec::Vorbis => "Vorbis",
+            AudioCodec::Lc3 => "LC3",
+            AudioCodec::Alac => "ALAC",
+            AudioCodec::WavPack => "WavPack",
+            AudioCodec::Ac3 => "AC-3",
+            AudioCodec::Eac3 => "E-AC-3",
             AudioCodec::Flac => tl!("FLAC (lossless)"),
             _ => tl!("Uncompressed (PCM)"),
         };
@@ -732,34 +793,62 @@ fn audio_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
         }
     });
     row(ui, t, tl!("Sample Rate"), |ui| {
-        let rates: [Option<u32>; 5] = [None, Some(32_000), Some(44_100), Some(48_000), Some(96_000)];
-        let lab = |r: &Option<u32>| r.map(|r| format!("{r} Hz")).unwrap_or_else(|| tlf!("Match Source ({seq_sr} Hz)", seq_sr));
-        let labels: Vec<(String, bool)> = rates.iter().map(|r| (lab(r), true)).collect();
+        if fixed_rate {
+            ui.label("48000 Hz");
+            return;
+        }
+        let rates = [None, Some(32_000), Some(44_100), Some(48_000), Some(96_000)];
+        let lab = |r: &Option<u32>| match r {
+            Some(rate) => format!("{rate} Hz"),
+            None if dolby => "48000 Hz".into(),
+            None => tlf!("Match Source ({seq_sr} Hz)", seq_sr),
+        };
+        let labels: Vec<(String, bool)> = rates
+            .iter()
+            .map(|r| {
+                (
+                    lab(r),
+                    if wmv { matches!(r, Some(44_100 | 48_000)) || r.is_none() && matches!(seq_sr, 44_100 | 48_000) } else { !dolby || *r != Some(96_000) },
+                )
+            })
+            .collect();
         if let Some(i) = combo(ui, reg, "export.audio.sampleRate", &lab(&s.audio.sample_rate), &labels, 180.0) {
             s.audio.sample_rate = rates[i];
         }
     });
     row(ui, t, tl!("Channels"), |ui| {
         let names = [tl!("Mono"), tl!("Stereo"), "5.1"];
+        let names = if stereo_max { &names[..2] } else { &names[..] };
         let cur = match s.audio.channels {
+            0 | 1 if stereo_max => names[0],
             1 => names[0],
-            6 => names[2],
+            6 if names.len() > 2 => names[2],
             _ => names[1],
         };
-        if let Some(i) = combo(ui, reg, "export.audio.channels", cur, &opts(&names), 120.0) {
+        if let Some(i) = combo(ui, reg, "export.audio.channels", cur, &opts(names), 120.0) {
             s.audio.channels = [1, 2, 6][i.min(2)];
         }
     });
-    if matches!(s.audio_codec(), AudioCodec::Aac | AudioCodec::Mp3) {
+    if dolby || matches!(s.audio_codec(), AudioCodec::Aac | AudioCodec::Mp3 | AudioCodec::Opus | AudioCodec::Vorbis | AudioCodec::Lc3) {
         row(ui, t, tl!("Audio Bitrate"), |ui| {
-            // MP3 bit rates are Layer III's (16-24 kHz streams stop at 160 kbps)
-            let rates: &[u32] = if s.audio_codec() == AudioCodec::Mp3 { &[64, 96, 128, 160, 192, 256, 320] } else { &[128, 160, 192, 256, 320] };
+            let (rates, kbps): (&[u32], u32) = match s.audio_codec() {
+                AudioCodec::Mp3 => (&[64, 96, 128, 160, 192, 256, 320], s.audio.bitrate_kbps),
+                AudioCodec::Opus => (&[24, 48, 64, 96, 128, 160, 192, 256, 320], s.opus_bitrate_kbps()),
+                AudioCodec::Vorbis => (&[48, 64, 96, 128, 160, 192, 256, 320], s.vorbis_bitrate_kbps()),
+                AudioCodec::Lc3 => (&[32, 48, 64, 96, 128, 160, 192, 256, 320], s.lc3_bitrate_kbps()),
+                AudioCodec::Ac3 | AudioCodec::Eac3 => (&[160, 192, 224, 256, 320, 384, 448, 512, 576, 640], s.dolby_bitrate_kbps()),
+                _ => (&[128, 160, 192, 256, 320], s.audio.bitrate_kbps),
+            };
             let labels: Vec<(String, bool)> = rates.iter().map(|r| (format!("{r} kbps"), true)).collect();
-            if let Some(&r) = combo(ui, reg, "export.audio.bitrate", &format!("{} kbps", s.audio.bitrate_kbps), &labels, 120.0).and_then(|i| rates.get(i)) {
+            if let Some(&r) = combo(ui, reg, "export.audio.bitrate", &format!("{kbps} kbps"), &labels, 120.0).and_then(|i| rates.get(i)) {
                 s.audio.bitrate_kbps = r;
             }
         });
-    } else {
+    } else if dv {
+        row(ui, t, tl!("Sample Size"), |ui| {
+            ui.label(tl!("16 bit"));
+        });
+    } else if !wmv {
         row(ui, t, tl!("Sample Size"), |ui| {
             // every size, the ones this codec and container cannot store greyed out; a size the
             // audio format no longer takes (float after switching to FLAC) becomes 32-bit integer

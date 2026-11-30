@@ -11,7 +11,13 @@ workspace = true
 
 [dependencies]
 craft-audio = { workspace = true }
+lc3 = { workspace = true }
+wavicle = { workspace = true }
 craft-video = { workspace = true }
+openjp2 = { workspace = true }
+oxideav-core = { workspace = true }
+oxideav-mpeg4video = { workspace = true }
+oxideav-jpegxs = { workspace = true }
 filmcraft-time = { workspace = true }
 filmcraft-color = { workspace = true }
 filmcraft-frame = { workspace = true }
@@ -30,8 +36,17 @@ web-time = "1"
 # Bootstrap audio decoding (MPL-2.0, used unmodified); replaced by own decoders over time.
 symphonia = { version = "0.5.5", default-features = false, features = ["aac", "mp1", "mp2", "mp3", "flac", "alac", "pcm", "wav", "aiff", "ogg", "vorbis", "isomp4"] }
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tempfile = "3"
+
+# The 0.7 DSP references SVE2 on Apple Silicon even though that variant is unavailable there.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+nanocodec = { version = "=0.6.0", default-features = false, features = ["vvc", "av2"] }
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(all(target_os = "macos", target_arch = "aarch64"))))'.dependencies]
+nanocodec = { workspace = true, features = ["vvc", "av2"] }
+
+[dev-dependencies]
 filmcraft-testkit = { workspace = true }
 serde_json = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }

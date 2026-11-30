@@ -256,6 +256,15 @@ fn handle_ui_set(app: &mut FilmcraftApp, ctx: &egui::Context, p: &Value) -> Outc
             d.params[k.as_str()] = v.clone();
         }
     }
+    // Movavi Suite 27 UI state (`movavi_ui::MovaviUi`), merged
+    if let Some(patch) = p.get("movavi") {
+        let mut cur = serde_json::to_value(&app.ui.movavi).unwrap_or_default();
+        merge(&mut cur, patch);
+        match serde_json::from_value(cur) {
+            Ok(v) => app.ui.movavi = v,
+            Err(e) => return err(format!("`movavi`: {e}")),
+        }
+    }
     ok(Value::Null)
 }
 

@@ -23,18 +23,36 @@
 
 pub mod apv;
 pub mod audio;
+#[cfg(not(target_arch = "wasm32"))]
+mod av2_ivf;
 pub mod avi;
+#[cfg(any(unix, windows))]
+pub mod codec_tool;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod codec_worker;
 pub mod dv;
+#[cfg(any(unix, windows))]
+pub mod evc;
 pub mod gop;
 pub mod hw;
 mod hw_frame;
+pub mod jpeg2000;
+mod jpeg_xs;
+mod lc3_file;
+#[cfg(any(unix, windows))]
+pub mod lcevc;
+#[cfg(any(unix, windows))]
+pub mod ldac_file;
 pub mod mkv;
 pub mod mp4;
 pub mod mpeg;
+mod mpeg4_visual;
 pub mod mxf;
 pub mod ogg;
 mod stream_color;
 pub mod video;
+#[cfg(not(target_arch = "wasm32"))]
+mod vvc;
 mod webm_alpha;
 pub mod y4m;
 
@@ -78,9 +96,11 @@ impl From<CodecError> for filmcraft_media::MediaError {
 }
 
 /// Our own (pure-Rust) decoders, in the order they are tried.
-const BUILTIN_FACTORIES: [VideoDecoderFactory; 11] = [
+const BUILTIN_FACTORIES: &[VideoDecoderFactory] = &[
     video::h264_factory,
     video::hevc_factory,
+    #[cfg(not(target_arch = "wasm32"))]
+    vvc::factory,
     video::vp8_factory,
     video::vp9_factory,
     video::av1_factory,
@@ -88,7 +108,9 @@ const BUILTIN_FACTORIES: [VideoDecoderFactory; 11] = [
     video::prores_factory,
     video::dnx_factory,
     video::mjpeg_factory,
+    jpeg2000::factory,
     video::mpeg2_factory,
+    mpeg4_visual::factory,
     video::raw_factory,
 ];
 
@@ -145,7 +167,22 @@ fn undecodable_codec(entry: &filmcraft_isobmff::SampleEntry) -> String {
 /// Openers for the engine's media pool (MP4/MOV, Matroska/WebM, MXF, Ogg Opus/Vorbis, MPEG TS/PS and
 /// MPEG-1/2 video elementary streams, APV raw bitstreams, YUV4MPEG2, standalone audio).
 pub fn openers() -> Vec<filmcraft_media::Opener> {
-    vec![mp4::opener, mkv::opener, mxf::opener, ogg::opener, mpeg::opener, apv::opener, avi::opener, y4m::opener, audio::opener]
+    vec![
+        mp4::opener,
+        mkv::opener,
+        mxf::opener,
+        ogg::opener,
+        lc3_file::opener,
+        #[cfg(any(unix, windows))]
+        ldac_file::opener,
+        mpeg::opener,
+        apv::opener,
+        #[cfg(not(target_arch = "wasm32"))]
+        av2_ivf::opener,
+        avi::opener,
+        y4m::opener,
+        audio::opener,
+    ]
 }
 
 fn reader_registry() -> &'static RwLock<Vec<filmcraft_media::ReaderOpener>> {
@@ -156,11 +193,16 @@ fn reader_registry() -> &'static RwLock<Vec<filmcraft_media::ReaderOpener>> {
             mkv::reader_opener,
             mxf::reader_opener,
             ogg::reader_opener,
+            lc3_file::reader_opener,
+            #[cfg(any(unix, windows))]
+            ldac_file::reader_opener,
             mpeg::reader_opener,
             apv::reader_opener,
+            #[cfg(not(target_arch = "wasm32"))]
+            av2_ivf::reader_opener,
             y4m::reader_opener,
-            avi::reader_opener,
             dv::reader_opener,
+            avi::reader_opener,
         ])
     })
 }

@@ -86,7 +86,22 @@ pub type AudioEncoderFactory = fn(format: Format, sample_rate: u32, channels: u3
 
 pub(crate) fn video_factories() -> &'static RwLock<Vec<EncoderFactory>> {
     static F: OnceLock<RwLock<Vec<EncoderFactory>>> = OnceLock::new();
-    F.get_or_init(|| RwLock::new(vec![h264_factory, hevc_factory, prores_factory, dnx_factory, apv_factory, mjpeg_factory]))
+    F.get_or_init(|| {
+        RwLock::new(vec![
+            h264_factory,
+            hevc_factory,
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::av1::factory,
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::vvc_out::factory,
+            crate::mpeg4_visual_out::factory,
+            crate::jpeg2000_out::mxf_factory,
+            prores_factory,
+            dnx_factory,
+            apv_factory,
+            mjpeg_factory,
+        ])
+    })
 }
 
 pub(crate) fn audio_factories() -> &'static RwLock<Vec<AudioEncoderFactory>> {

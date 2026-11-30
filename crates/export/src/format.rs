@@ -17,10 +17,51 @@ pub enum Format {
     /// export the hardware declines or cannot open, so the format is available everywhere.
     #[serde(rename = "hevc", alias = "Hevc")]
     Hevc,
-    /// MPEG-4, AV1 Main (8-bit) video + AAC audio. There is no built-in encoder: offered where a
-    /// hardware encoder registers one.
+    /// MPEG-4, H.266 / VVC software encoding with 8-bit SDR samples and optional AAC audio.
+    #[serde(rename = "vvc", alias = "h266")]
+    Vvc,
+    /// MPEG-5 EVC in MP4 using the XEVE encoder.
+    #[serde(rename = "evc", alias = "Evc")]
+    Evc,
+    /// AVC base and LCEVC enhancement tracks in one MP4.
+    #[serde(rename = "lcevc")]
+    Lcevc,
+    /// MPEG-4, AV1 Main (8-bit) software video encoding with optional AAC audio.
     #[serde(rename = "av1", alias = "Av1")]
     Av1,
+    /// AV2 bitstream in a video-only IVF file.
+    #[serde(rename = "av2", alias = "Av2")]
+    Av2,
+    /// Matroska with VP8 video and optional PCM audio.
+    #[serde(rename = "vp8")]
+    Vp8,
+    /// Matroska with VP9 Profile 0 video and optional PCM audio.
+    #[serde(rename = "vp9")]
+    Vp9,
+    /// Progressive 8-bit MPEG-2 video elementary stream (ITU-T H.262).
+    #[serde(rename = "mpeg2", alias = "m2v")]
+    Mpeg2,
+    /// ISO/IEC 14496-2 Visual, in MP4.
+    #[serde(rename = "mpeg4-visual", alias = "mpeg4", alias = "mp4v")]
+    Mpeg4Visual,
+    /// WMV video and WMA audio in ASF. The Windows platform registers it.
+    #[serde(rename = "wmv", alias = "asf")]
+    Wmv,
+    /// DV25 in an AVI Type 2 file. The Windows platform registers it.
+    #[serde(rename = "dv", alias = "dv25")]
+    Dv,
+    /// Raw DV25 DIF frames with optional embedded PCM.
+    #[serde(rename = "dv-raw", alias = "dif", alias = "DvRaw")]
+    DvRaw,
+    /// Lossless SDR RGB JPEG 2000 in Matroska, with optional PCM audio.
+    #[serde(rename = "jpeg2000", alias = "j2k")]
+    Jpeg2000,
+    /// Lossless JPEG 2000 Part 1, BT.709 10-bit 4:2:2 in MXF OP1a.
+    #[serde(rename = "jpeg2000-mxf", alias = "j2k-mxf")]
+    Jpeg2000Mxf,
+    /// SMPTE ST 2124 JPEG XS picture essence in MXF OP1a.
+    #[serde(rename = "jpeg-xs-mxf", alias = "jpegxs")]
+    JpegXsMxf,
     /// QuickTime, Apple ProRes 422 (HQ unless the settings pick another flavour) + PCM.
     #[serde(rename = "prores", alias = "ProRes")]
     ProRes,
@@ -34,9 +75,6 @@ pub enum Format {
     /// QuickTime, Motion-JPEG + PCM.
     #[serde(rename = "mjpeg", alias = "Mjpeg")]
     Mjpeg,
-    /// Raw PAL or NTSC DV25 with optional embedded PCM.
-    #[serde(rename = "dv-raw", alias = "DvRaw")]
-    DvRaw,
     /// Numbered PNG stills ([`image_sequence_path`]).
     #[serde(rename = "png", alias = "PngSequence")]
     PngSequence,
@@ -62,6 +100,10 @@ pub enum Format {
     Gif,
     #[serde(rename = "wav", alias = "Wav")]
     Wav,
+    #[serde(rename = "pcma")]
+    Pcma,
+    #[serde(rename = "pcmu")]
+    Pcmu,
     #[serde(rename = "aiff", alias = "Aiff")]
     Aiff,
     /// AAC Audio: the mix alone, AAC-LC in an MPEG-4 audio file (`.m4a`), or a raw ADTS stream when
@@ -72,9 +114,33 @@ pub enum Format {
     /// rate in a plain `.mp3` stream, from our own encoder (`filmcraft-mp3enc`).
     #[serde(rename = "mp3", alias = "Mp3")]
     Mp3,
+    /// Ogg Opus audio (RFC 7845).
+    #[serde(rename = "opus")]
+    Opus,
+    /// Ogg Vorbis audio.
+    #[serde(rename = "vorbis")]
+    Vorbis,
+    /// Bluetooth SIG LC3 reference bitstream file.
+    #[serde(rename = "lc3")]
+    Lc3,
+    /// LDAC transport frames with a Sony codec information header.
+    #[serde(rename = "ldac", alias = "Ldac")]
+    Ldac,
     /// FLAC (RFC 9639): lossless compressed audio.
     #[serde(rename = "flac", alias = "Flac")]
     Flac,
+    /// Apple Lossless audio in an MPEG-4 file.
+    #[serde(rename = "alac")]
+    Alac,
+    /// Lossless WavPack mono or stereo.
+    #[serde(rename = "wavpack", alias = "wv")]
+    WavPack,
+    /// Dolby Digital audio in a syncframe stream or an MPEG-4 file.
+    #[serde(rename = "ac3")]
+    Ac3,
+    /// Dolby Digital Plus audio in a syncframe stream or an MPEG-4 file.
+    #[serde(rename = "eac3", alias = "ec3")]
+    Eac3,
     /// MXF OP1a (SMPTE ST 378): frame-wrapped DNxHR, ProRes or H.264 ([`MxfVideoCodec`]) + PCM.
     #[serde(rename = "mxf-op1a", alias = "MxfOp1a")]
     MxfOp1a,
@@ -89,14 +155,27 @@ impl Format {
         Some(match s.to_ascii_lowercase().replace([' ', '-', '_', '.'], "").as_str() {
             "h264" | "mp4" | "avc" | "m4v" => Format::H264,
             "hevc" | "h265" | "hvc1" | "hev1" | "x265" => Format::Hevc,
+            "vvc" | "h266" | "vvc1" | "vvi1" => Format::Vvc,
+            "evc" | "evc1" | "mpeg5evc" => Format::Evc,
+            "lcevc" | "lvc1" | "mpeg5lcevc" => Format::Lcevc,
             "av1" | "av01" => Format::Av1,
+            "av2" | "av02" => Format::Av2,
+            "vp8" | "vp08" => Format::Vp8,
+            "vp9" | "vp09" => Format::Vp9,
+            "mpeg2" | "m2v" | "h262" => Format::Mpeg2,
+            "mpeg4visual" | "mpeg4" | "mp4v" | "mpeg4part2" => Format::Mpeg4Visual,
+            "wmv" | "asf" => Format::Wmv,
+            "dv" | "dv25" | "dvavi" => Format::Dv,
+            "dvraw" | "rawdv" | "dif" => Format::DvRaw,
+            "jpeg2000" | "j2k" | "mjp2" => Format::Jpeg2000,
+            "jpeg2000mxf" | "j2kmxf" => Format::Jpeg2000Mxf,
+            "jpegxsmxf" | "jpegxs" | "jxsmxf" => Format::JpegXsMxf,
             "prores" | "mov" | "appleprores" => Format::ProRes,
             "dnxhr" | "dnxhd" | "dnx" | "avid" | "aviddnxhr" | "aviddnxhd" | "vc3" => Format::DnxHr,
             "apv" | "apv1" => Format::Apv,
             "mxf" | "mxfop1a" | "op1a" => Format::MxfOp1a,
             "mxfopatom" | "opatom" | "mxfatom" | "avidmxf" => Format::MxfOpAtom,
             "mjpeg" | "motionjpeg" | "jpeg" => Format::Mjpeg,
-            "dv" | "dv25" | "dvraw" | "rawdv" | "dif" => Format::DvRaw,
             "png" | "pngsequence" => Format::PngSequence,
             "tif" | "tiff" | "tiffsequence" => Format::TiffSequence,
             "bmp" | "bmpsequence" => Format::BmpSequence,
@@ -107,10 +186,20 @@ impl Format {
             "exr" | "openexr" | "exrsequence" | "openexrsequence" => Format::ExrSequence,
             "gif" | "animatedgif" => Format::Gif,
             "wav" | "waveform" | "waveformaudio" => Format::Wav,
+            "pcma" | "g711alaw" | "alaw" => Format::Pcma,
+            "pcmu" | "g711mulaw" | "mulaw" => Format::Pcmu,
             "aif" | "aiff" | "aifc" => Format::Aiff,
             "aac" | "aacaudio" | "m4a" | "adts" => Format::Aac,
             "mp3" | "mp3audio" | "mpeg3" | "mpeglayer3" => Format::Mp3,
+            "opus" => Format::Opus,
+            "vorbis" | "oggvorbis" | "ogg" | "oga" => Format::Vorbis,
+            "lc3" => Format::Lc3,
+            "ldac" => Format::Ldac,
             "flac" | "fla" => Format::Flac,
+            "alac" => Format::Alac,
+            "wavpack" | "wv" => Format::WavPack,
+            "ac3" => Format::Ac3,
+            "eac3" | "ec3" => Format::Eac3,
             _ => return None,
         })
     }
@@ -119,12 +208,25 @@ impl Format {
         match self {
             Format::H264 => "h264",
             Format::Hevc => "hevc",
+            Format::Vvc => "vvc",
+            Format::Evc => "evc",
+            Format::Lcevc => "lcevc",
             Format::Av1 => "av1",
+            Format::Av2 => "av2",
+            Format::Vp8 => "vp8",
+            Format::Vp9 => "vp9",
+            Format::Mpeg2 => "mpeg2",
+            Format::Mpeg4Visual => "mpeg4-visual",
+            Format::Wmv => "wmv",
+            Format::Dv => "dv",
+            Format::DvRaw => "dv-raw",
+            Format::Jpeg2000 => "jpeg2000",
+            Format::Jpeg2000Mxf => "jpeg2000-mxf",
+            Format::JpegXsMxf => "jpeg-xs-mxf",
             Format::ProRes => "prores",
             Format::DnxHr => "dnxhr",
             Format::Apv => "apv",
             Format::Mjpeg => "mjpeg",
-            Format::DvRaw => "dv-raw",
             Format::PngSequence => "png",
             Format::TiffSequence => "tiff",
             Format::BmpSequence => "bmp",
@@ -134,19 +236,34 @@ impl Format {
             Format::ExrSequence => "exr",
             Format::Gif => "gif",
             Format::Wav => "wav",
+            Format::Pcma => "pcma",
+            Format::Pcmu => "pcmu",
             Format::Aiff => "aiff",
             Format::Aac => "aac",
             Format::Mp3 => "mp3",
+            Format::Opus => "opus",
+            Format::Vorbis => "vorbis",
+            Format::Lc3 => "lc3",
+            Format::Ldac => "ldac",
             Format::Flac => "flac",
+            Format::Alac => "alac",
+            Format::WavPack => "wavpack",
+            Format::Ac3 => "ac3",
+            Format::Eac3 => "eac3",
             Format::MxfOp1a => "mxf-op1a",
             Format::MxfOpAtom => "mxf-opatom",
         }
     }
     pub fn extension(self) -> &'static str {
         match self {
-            Format::H264 | Format::Hevc | Format::Av1 => "mp4",
-            Format::ProRes | Format::DnxHr | Format::Apv | Format::Mjpeg => "mov",
+            Format::H264 | Format::Hevc | Format::Vvc | Format::Evc | Format::Lcevc | Format::Av1 | Format::Mpeg4Visual => "mp4",
+            Format::Vp8 | Format::Vp9 | Format::Jpeg2000 => "mkv",
+            Format::Mpeg2 => "m2v",
+            Format::Wmv => "wmv",
+            Format::Dv => "avi",
             Format::DvRaw => "dv",
+            Format::Av2 => "ivf",
+            Format::ProRes | Format::DnxHr | Format::Apv | Format::Mjpeg => "mov",
             Format::PngSequence => "png",
             Format::TiffSequence => "tif",
             Format::BmpSequence => "bmp",
@@ -155,24 +272,45 @@ impl Format {
             Format::DpxSequence => "dpx",
             Format::ExrSequence => "exr",
             Format::Gif => "gif",
-            Format::Wav => "wav",
+            Format::Wav | Format::Pcma | Format::Pcmu => "wav",
             Format::Aiff => "aif",
             Format::Aac => "m4a",
             Format::Mp3 => "mp3",
+            Format::Opus => "opus",
+            Format::Vorbis => "ogg",
+            Format::Lc3 => "lc3",
+            Format::Ldac => "ldac",
             Format::Flac => "flac",
-            Format::MxfOp1a | Format::MxfOpAtom => "mxf",
+            Format::Alac => "m4a",
+            Format::WavPack => "wv",
+            Format::Ac3 => "ac3",
+            Format::Eac3 => "eac3",
+            Format::MxfOp1a | Format::MxfOpAtom | Format::Jpeg2000Mxf | Format::JpegXsMxf => "mxf",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Format::H264 => "H.264",
             Format::Hevc => "H.265 (HEVC)",
+            Format::Vvc => "H.266 (VVC)",
+            Format::Evc => "MPEG-5 EVC",
+            Format::Lcevc => "MPEG-5 LCEVC",
             Format::Av1 => "AV1",
+            Format::Av2 => "AV2",
+            Format::Vp8 => "VP8",
+            Format::Vp9 => "VP9",
+            Format::Mpeg2 => "MPEG-2 Video",
+            Format::Mpeg4Visual => "MPEG-4 Visual (Part 2)",
+            Format::Wmv => "Windows Media Video (ASF)",
+            Format::Dv => "DV25 (AVI)",
+            Format::DvRaw => "DV25 (Raw DV)",
+            Format::Jpeg2000 => "JPEG 2000 (lossless)",
+            Format::Jpeg2000Mxf => "JPEG 2000 (MXF OP1a)",
+            Format::JpegXsMxf => "JPEG XS (MXF OP1a)",
             Format::ProRes => "Apple ProRes",
             Format::DnxHr => "Avid DNxHR",
             Format::Apv => "APV",
             Format::Mjpeg => "QuickTime (Motion JPEG)",
-            Format::DvRaw => "DV25 (Raw DV)",
             Format::PngSequence => "PNG",
             Format::TiffSequence => "TIFF",
             Format::BmpSequence => "BMP",
@@ -182,10 +320,20 @@ impl Format {
             Format::ExrSequence => "OpenEXR",
             Format::Gif => "Animated GIF",
             Format::Wav => "Waveform Audio",
+            Format::Pcma => "G.711 A-law (WAV)",
+            Format::Pcmu => "G.711 μ-law (WAV)",
             Format::Aiff => "AIFF",
             Format::Aac => "AAC Audio",
             Format::Mp3 => "MP3",
+            Format::Opus => "Opus (Ogg)",
+            Format::Vorbis => "Vorbis (Ogg)",
+            Format::Lc3 => "LC3 Audio",
+            Format::Ldac => "LDAC Audio",
             Format::Flac => "FLAC",
+            Format::Alac => "Apple Lossless (ALAC)",
+            Format::WavPack => "WavPack (lossless)",
+            Format::Ac3 => "Dolby Digital (AC-3)",
+            Format::Eac3 => "Dolby Digital Plus (E-AC-3)",
             Format::MxfOp1a => "MXF OP1a",
             Format::MxfOpAtom => "MXF OP-Atom",
         }
@@ -203,44 +351,95 @@ impl Format {
                 | Format::ExrSequence
         )
     }
+    /// DV25 export uses the PAL or NTSC video standard and fixed-rate PCM.
+    pub fn is_dv(self) -> bool {
+        matches!(self, Format::Dv | Format::DvRaw)
+    }
     /// An MXF container format.
     pub fn is_mxf(self) -> bool {
-        matches!(self, Format::MxfOp1a | Format::MxfOpAtom)
+        matches!(self, Format::MxfOp1a | Format::MxfOpAtom | Format::Jpeg2000Mxf | Format::JpegXsMxf)
     }
     /// Whether the crate carries an encoder for the format; the others need one registered at runtime
     /// ([`register_format_probe`]).
     pub fn has_builtin_encoder(self) -> bool {
         match self {
-            Format::Av1 => false,
-            Format::DvRaw => cfg!(not(target_arch = "wasm32")),
-            _ => true,
+            Format::Wmv | Format::Dv => return false,
+            Format::DvRaw => return cfg!(not(target_arch = "wasm32")),
+            #[cfg(any(unix, windows))]
+            Format::Ldac => return crate::ldac_out::available(),
+            #[cfg(any(unix, windows))]
+            Format::Evc => return crate::evc_out::available(),
+            #[cfg(any(unix, windows))]
+            Format::Lcevc => return crate::lcevc_out::available(),
+            #[cfg(any(unix, windows))]
+            Format::JpegXsMxf => return crate::jpeg_xs_out::available(),
+            #[cfg(not(any(unix, windows)))]
+            Format::Ldac | Format::Evc | Format::Lcevc | Format::JpegXsMxf => return false,
+            _ => {}
         }
+        !(matches!(self, Format::Av1 | Format::Av2 | Format::Vvc | Format::Vorbis) || self.is_vpx()) || cfg!(not(target_arch = "wasm32"))
     }
-    /// Sound without picture: Waveform Audio, AIFF, AAC Audio, MP3 and FLAC.
+    /// Sound without picture.
     pub fn is_audio_only(self) -> bool {
-        matches!(self, Format::Wav | Format::Aiff | Format::Aac | Format::Mp3 | Format::Flac)
+        self.is_g711()
+            || matches!(
+                self,
+                Format::Wav
+                    | Format::Aiff
+                    | Format::Aac
+                    | Format::Mp3
+                    | Format::Opus
+                    | Format::Vorbis
+                    | Format::Lc3
+                    | Format::Ldac
+                    | Format::Flac
+                    | Format::Alac
+                    | Format::WavPack
+                    | Format::Ac3
+                    | Format::Eac3
+            )
+    }
+    pub fn is_g711(self) -> bool {
+        matches!(self, Format::Pcma | Format::Pcmu)
+    }
+    /// VP8 and VP9 video with Matroska output.
+    pub fn is_vpx(self) -> bool {
+        matches!(self, Format::Vp8 | Format::Vp9)
     }
     /// H.264 or H.265: MPEG-4 (or QuickTime) with AAC audio, set up with the same bitrate controls.
     pub fn is_h26x(self) -> bool {
         matches!(self, Format::H264 | Format::Hevc)
     }
-    /// A bitrate-controlled MPEG-4 video format with AAC audio: H.264, H.265 or AV1 (MPEG-4 only).
+    /// MPEG-4 video formats that can include AAC audio.
     pub fn is_mp4_video(self) -> bool {
-        matches!(self, Format::H264 | Format::Hevc | Format::Av1)
+        matches!(self, Format::H264 | Format::Hevc | Format::Vvc | Format::Av1 | Format::Mpeg4Visual)
     }
     /// Whether the file is MPEG-4 rather than QuickTime for `mux`.
     pub fn is_mp4_with(self, mux: Multiplexer) -> bool {
-        self == Format::Av1 || (self.is_h26x() && mux == Multiplexer::Mp4)
+        matches!(self, Format::Av1 | Format::Vvc | Format::Mpeg4Visual) || (self.is_h26x() && mux == Multiplexer::Mp4)
     }
-    pub const ALL: [Format; 23] = [
+    pub const ALL: [Format; 46] = [
         Format::H264,
         Format::Hevc,
+        Format::Vvc,
+        Format::Evc,
+        Format::Lcevc,
         Format::Av1,
+        Format::Av2,
+        Format::Vp8,
+        Format::Vp9,
+        Format::Mpeg2,
+        Format::Mpeg4Visual,
+        Format::Wmv,
+        Format::Dv,
+        Format::DvRaw,
+        Format::Jpeg2000,
+        Format::Jpeg2000Mxf,
+        Format::JpegXsMxf,
         Format::ProRes,
         Format::DnxHr,
         Format::Apv,
         Format::Mjpeg,
-        Format::DvRaw,
         Format::PngSequence,
         Format::TiffSequence,
         Format::BmpSequence,
@@ -250,10 +449,20 @@ impl Format {
         Format::ExrSequence,
         Format::Gif,
         Format::Wav,
+        Format::Pcma,
+        Format::Pcmu,
         Format::Aiff,
         Format::Aac,
         Format::Mp3,
+        Format::Opus,
+        Format::Vorbis,
+        Format::Lc3,
+        Format::Ldac,
         Format::Flac,
+        Format::Alac,
+        Format::WavPack,
+        Format::Ac3,
+        Format::Eac3,
         Format::MxfOp1a,
         Format::MxfOpAtom,
     ];
@@ -507,11 +716,14 @@ impl ExportSettings {
         }
         let sample_format = self.audio.sample_format();
         if (self.has_audio() || self.format.is_audio_only())
-            && !matches!(self.audio_codec(), AudioCodec::Aac | AudioCodec::Mp3)
+            && !matches!(
+                self.audio_codec(),
+                AudioCodec::Aac | AudioCodec::Mp3 | AudioCodec::Opus | AudioCodec::Vorbis | AudioCodec::Lc3 | AudioCodec::Ac3 | AudioCodec::Eac3
+            )
             && !self.supports_sample_format(sample_format)
         {
             if self.format == Format::DvRaw {
-                return Err(ExportError::Unsupported("raw DV25 writes 16-bit PCM".into()));
+                return Err(ExportError::Unsupported("raw DV25 audio uses 16-bit PCM".into()));
             }
             let codec = if self.audio_codec() == AudioCodec::Flac { "FLAC" } else { self.format.label() };
             return Err(ExportError::Unsupported(format!("{codec} audio has no {} samples: choose 16, 24 or 32 bit", sample_format.label())));
@@ -524,14 +736,17 @@ impl ExportSettings {
             return Err(ExportError::Unsupported("H.265 export has no two-pass mode: choose CBR or VBR, 1 pass".into()));
         }
         if self.format == Format::Av1 && self.bitrate_mode == BitrateMode::Vbr2Pass {
-            return Err(ExportError::Unsupported("AV1 export has no two-pass mode: choose CBR or VBR, 1 pass".into()));
+            return Err(ExportError::Unsupported("AV1 export has no two-pass mode: choose VBR, 1 pass".into()));
+        }
+        if self.format == Format::Av1 && self.bitrate_mode == BitrateMode::Cbr {
+            return Err(ExportError::Unsupported("AV1 export has no CBR mode: choose VBR, 1 pass".into()));
         }
         if self.bitrate_mode == BitrateMode::Crf {
             if self.format == Format::Hevc {
                 return Err(ExportError::Unsupported("H.265 export has no CRF mode: choose CBR or VBR, 1 pass".into()));
             }
             if self.format == Format::Av1 {
-                return Err(ExportError::Unsupported("AV1 export has no CRF mode: choose CBR or VBR, 1 pass".into()));
+                return Err(ExportError::Unsupported("AV1 export has no CRF mode: choose VBR, 1 pass".into()));
             }
             if !self.crf.is_finite() || !(0.0..=51.0).contains(&self.crf) {
                 return Err(ExportError::Unsupported("CRF must be between 0 and 51".into()));
@@ -562,6 +777,18 @@ impl ExportSettings {
             return Err(ExportError::Unsupported("output frame rate must be positive and at most 1000 fps".into()));
         }
         self.validate_audio_settings()?;
+        if matches!(self.format, Format::Ac3 | Format::Eac3) && self.audio.sample_rate.is_some_and(|rate| !matches!(rate, 32_000 | 44_100 | 48_000)) {
+            return Err(ExportError::Unsupported("AC-3 and E-AC-3 support 32000, 44100 and 48000 Hz".into()));
+        }
+        if matches!(self.format, Format::Mpeg2 | Format::Jpeg2000) && self.pixel_aspect.is_some_and(|(n, d)| n == 0 || n != d) {
+            return Err(ExportError::Unsupported(format!("{} export requires square pixels", self.format.label())));
+        }
+        if matches!(self.format, Format::Av2 | Format::Vvc | Format::Evc | Format::Lcevc) && self.pixel_aspect.is_some_and(|(n, d)| n != d || n == 0) {
+            return Err(ExportError::Unsupported(format!("{} export requires square pixels", self.format.label())));
+        }
+        if self.format.is_vpx() && self.pixel_aspect.is_some_and(|(n, d)| n != d || n == 0) {
+            return Err(ExportError::Unsupported("VP8 and VP9 export require square pixels".into()));
+        }
         if self.field_order != FieldOrder::Progressive && self.has_video() {
             return Err(ExportError::Unsupported(format!("{} field order: FilmCraft's encoders write progressive frames", self.field_order.label())));
         }

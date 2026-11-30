@@ -90,6 +90,11 @@ pub fn register() -> Availability {
     #[cfg(target_os = "windows")]
     {
         filmcraft_export::register_format_probe(filmcraft_export::Format::Hevc, nvenc::hevc_available);
+        filmcraft_export::register_format_probe(filmcraft_export::Format::Wmv, media_foundation::native_file::wmv_available);
+        filmcraft_export::register_format_probe(filmcraft_export::Format::Dv, media_foundation::dv::available);
+        filmcraft_export::register_native_file_writer(media_foundation::native_file::writer);
+        filmcraft_codecs::register_reader_opener(media_foundation::native_file::reader_opener);
+        filmcraft_codecs::register_reader_opener(media_foundation::raw_dv::reader_opener);
         // HDR sequences export as HEVC Main 10 (PQ / HLG) on NVENC where it has a 10-bit encoder;
         // elsewhere the software encoder writes them
         filmcraft_export::register_hdr_probe(filmcraft_export::Format::Hevc, nvenc::hevc_hdr_available);

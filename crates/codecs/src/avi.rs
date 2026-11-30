@@ -3,7 +3,7 @@
 //! Video: Motion JPEG (frames without their own Huffman tables get the standard ones), H.264 and
 //! HEVC (Annex B byte streams, our decoders), and uncompressed RGB / YUV ([`RawFormat`]). A frame
 //! slot with an empty chunk (a "drop frame") repeats the picture before it. MPEG-4 Part 2
-//! (DivX / Xvid) and DV have no decoder yet: their streams are listed and report the codec.
+//! (DivX / Xvid) uses its VOL configuration and VOP coding order.
 //!
 //! Audio: PCM (integer and float) straight from the chunks; MPEG audio (MP3, MP2) and AC-3 frames,
 //! which AVI chunks need not follow, are found again across chunk boundaries
@@ -32,6 +32,7 @@ enum VCodec {
     Jpeg,
     H264,
     Hevc,
+    Mpeg4(Vec<u8>),
     Raw(RawFormat),
     /// No decoder: the codec's name.
     Unsupported(String),
@@ -53,9 +54,8 @@ fn video_codec(b: &BitmapInfo) -> (VCodec, String) {
         b"MJPG" | b"AVRN" | b"LJPG" | b"JPGL" | b"DMB1" | b"JPEG" | b"MJPA" => (VCodec::Jpeg, "Motion JPEG".into()),
         b"H264" | b"X264" | b"AVC1" | b"DAVC" | b"VSSH" => (VCodec::H264, "H.264".into()),
         b"HEVC" | b"H265" | b"HEV1" | b"HVC1" | b"X265" => (VCodec::Hevc, "HEVC".into()),
-        b"DIVX" | b"DX50" | b"XVID" | b"FMP4" | b"MP4V" | b"M4S2" | b"3IV2" | b"DIV3" | b"MP43" | b"MP42" => {
-            (VCodec::Unsupported("MPEG-4 Part 2 (DivX / Xvid)".into()), "MPEG-4 Part 2 (DivX / Xvid)".into())
-        }
+        b"DIVX" | b"DX50" | b"XVID" | b"FMP4" | b"MP4V" | b"M4S2" | b"3IV2" => (VCodec::Mpeg4(b.extra.clone()), "MPEG-4 Part 2 (DivX / Xvid)".into()),
+        b"DIV3" | b"MP43" | b"MP42" => (VCodec::Unsupported("Microsoft MPEG-4".into()), "Microsoft MPEG-4".into()),
         b"DVSD" | b"DV25" | b"DV50" | b"DVHD" | b"DVSL" | b"CDVC" | b"DVCP" | b"DVPP" => (VCodec::Unsupported("DV".into()), "DV".into()),
         _ => {
             let name = fourcc_text(b.compression);
@@ -70,6 +70,25 @@ struct VFrame {
     pts: i64,
     chunk: usize,
     key: bool,
+}
+
+/// AVI stores reference pictures ahead of any B-VOPs that depend on them.
+fn reorder_mpeg4_avi(frames: &mut [VFrame], coding: &[Option<u8>]) {
+    let slots: Vec<_> = frames.iter().map(|f| f.pts).collect();
+    let mut order = Vec::with_capacity(frames.len());
+    let mut anchor = None;
+    for (index, (frame, kind)) in frames.iter_mut().zip(coding).enumerate() {
+        frame.key = *kind == Some(0);
+        if *kind == Some(2) {
+            order.push(index);
+        } else if let Some(old) = anchor.replace(index) {
+            order.push(old);
+        }
+    }
+    order.extend(anchor);
+    for (index, pts) in order.into_iter().zip(slots) {
+        frames[index].pts = pts;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -276,6 +295,16 @@ impl AviSource {
                     _ => true,
                 };
                 vframes.push(VFrame { pts: i64::from(vs.start) + k as i64, chunk: k, key });
+            }
+            if matches!(codec, VCodec::Mpeg4(_)) {
+                let types = vframes.iter().map(|f| {
+                    let c = &vs.chunks[f.chunk];
+                    filmcraft_media::reader::read_range(&*bytes.0, c.offset, (c.size as usize).min(8 << 10))
+                        .ok()
+                        .and_then(|head| crate::mpeg4_visual::vop_type(&head))
+                });
+                let coding: Vec<_> = types.collect();
+                reorder_mpeg4_avi(&mut vframes, &coding);
             }
             vslots = i64::from(vs.start) + vs.chunks.len() as i64;
             // AVI has no timestamps: H.264 with B-frames is stored in decode order, and the
@@ -515,6 +544,7 @@ impl VideoSamples for AviVideo<'_> {
             VCodec::Jpeg => make_video_decoder(&SampleEntry::jpeg(w, h)),
             VCodec::H264 => Ok(Box::new(crate::video::H264Decoder::annexb())),
             VCodec::Hevc => Ok(Box::new(crate::video::HevcDecoder::annexb())),
+            VCodec::Mpeg4(extra) => crate::mpeg4_visual::decoder(Some((v.width, v.height)), extra),
             VCodec::Raw(f) => Ok(Box::new(RawVideoDecoder::new(*f, v.width, v.height, self.src.bottom_up)?)),
             VCodec::Unsupported(name) => Err(CodecError::Unsupported(format!("no decoder for {name} video"))),
         }
@@ -579,6 +609,41 @@ impl MediaSource for AviSource {
         filmcraft_media::resample_window_into(&src, s0, ainfo.sample_rate, start, sample_rate, &mut out.channels);
         Ok(out)
     }
+}
+
+/// Write the DV25 pictures of the native encoder's Type 2 AVI as raw DIF, adding its PCM mix.
+pub fn write_raw_dv25(
+    reader: filmcraft_media::SharedReader,
+    output: &mut dyn std::io::Write,
+    system: crate::dv::Dv25,
+    expected_pictures: usize,
+    audio: bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    let source = AviSource::open_reader("DV25 AVI", reader)?;
+    let stream = source.vstream.ok_or(MediaError::NoStream("video"))?;
+    if source.info.video.as_ref().is_none_or(|v| v.codec != "DV") || source.rate != system.rate() || source.vframes.len() != expected_pictures {
+        return Err(MediaError::Decode("the Windows encoder did not write the complete DV25 picture sequence".into()));
+    }
+    let mut position = 0i64;
+    for (index, picture) in source.vframes.iter().enumerate() {
+        if cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        let mut frame = source.read(stream, picture.chunk)?;
+        let pcm = if audio {
+            let count = system.export_samples(index);
+            let pcm = source.audio(position, count, crate::dv::EXPORT_AUDIO_RATE)?;
+            position += count as i64;
+            Some(pcm)
+        } else {
+            None
+        };
+        crate::dv::put_audio(&mut frame, system, pcm.as_ref())?;
+        crate::dv::put_timecode(&mut frame, system, index)?;
+        output.write_all(&frame).map_err(|e| MediaError::Io(format!("raw DV25 output: {e}")))?;
+    }
+    Ok(())
 }
 
 pub fn opener(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource, MediaError>> {

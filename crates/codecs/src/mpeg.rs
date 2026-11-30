@@ -784,7 +784,7 @@ impl VideoSamples for MpegVideo<'_> {
             return Err(CodecError::Unsupported(why.clone()));
         }
         Ok(match self.v.kind {
-            VKind::Mpeg2 => Box::new(Mpeg2Decoder::new(self.v.header.clone())),
+            VKind::Mpeg2 => Box::new(Mpeg2Decoder::new(self.v.header.clone()).with_frame_rate(self.src.info.frame_rate())),
             VKind::H264 => Box::new(H264Decoder::annexb()),
             VKind::Hevc => Box::new(HevcDecoder::annexb()),
         })

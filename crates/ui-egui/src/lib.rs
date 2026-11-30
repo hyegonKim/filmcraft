@@ -61,6 +61,7 @@ pub mod icons;
 mod ime_reset;
 pub mod links;
 pub mod menus;
+pub mod movavi_ui;
 pub mod native_dialogs;
 pub mod page_bar;
 pub mod panels;

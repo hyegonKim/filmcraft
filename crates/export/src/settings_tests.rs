@@ -788,6 +788,86 @@ fn mp3_settings_and_names() {
 }
 
 #[test]
+fn ogg_opus_roundtrip_preserves_the_export_range() {
+    let (project, sequence, sources) = matte([0.0, 0.0, 0.0, 1.0], 64, 36, Some(-9.0));
+    let dir = Scratch::new("ogg-opus");
+    let rate = 48_000;
+    // This end falls just before a packet boundary. Encoder delay forces one more packet.
+    let frames = 47_990;
+    let duration = Tick::from_units(frames as i64, rate);
+    for channels in [1, 2] {
+        let settings = ExportSettings {
+            format: Format::Opus,
+            path: dir.path(&format!("{channels}.opus")),
+            range: Some(TimeRange::new(Tick::ZERO, duration)),
+            audio: AudioSettings { channels, sample_rate: Some(44_100), bitrate_kbps: 96, ..Default::default() },
+            ..Default::default()
+        };
+        let report = export(&project, sequence, &settings, &sources, &Progress::default()).unwrap();
+        assert_eq!(report.frames, frames as u64);
+        let source = filmcraft_codecs::open_bytes(&settings.path, std::fs::read(&settings.path).unwrap().into()).unwrap();
+        assert_eq!(source.info().duration, duration);
+        let stream = &source.info().audio_streams[0];
+        assert_eq!((stream.codec.as_str(), stream.sample_rate, stream.channels), ("Opus", 48_000, channels));
+        let decoded = source.audio(frames as i64 - 480, 480, 48_000).unwrap();
+        for plane in &decoded.channels {
+            assert_eq!(plane.len(), 480);
+            assert!(plane.iter().all(|s| s.is_finite()));
+            assert!(plane.iter().any(|s| s.abs() > 0.03), "the tone must reach the end of the export");
+        }
+        if let Some(ffmpeg) = filmcraft_testkit::ffmpeg_or_skip("Opus export") {
+            let out = std::process::Command::new(ffmpeg).args(["-v", "error", "-i", &settings.path, "-f", "f32le", "-c:a", "pcm_f32le", "-"]).output().unwrap();
+            assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.stdout.len(), frames * channels as usize * std::mem::size_of::<f32>());
+        }
+    }
+}
+
+#[test]
+fn lc3_reference_file_reimports_with_exact_duration() {
+    let (project, sequence, sources) = matte([0.0, 0.0, 0.0, 1.0], 64, 36, Some(-9.0));
+    let dir = Scratch::new("lc3-audio");
+    let rate = 48_000;
+    let frames = 47_990;
+    let duration = Tick::from_units(frames as i64, rate);
+    for channels in [1, 2] {
+        let path = dir.path(&format!("{channels}.lc3"));
+        let settings = ExportSettings {
+            format: Format::Lc3,
+            path: path.clone(),
+            range: Some(TimeRange::new(Tick::ZERO, duration)),
+            audio: AudioSettings { channels, bitrate_kbps: 96, ..Default::default() },
+            ..Default::default()
+        };
+        let report = export(&project, sequence, &settings, &sources, &Progress::default()).unwrap();
+        assert_eq!(report.frames, frames as u64);
+        let bytes = std::fs::read(&path).unwrap();
+        let payload_len = 120;
+        // The last packet flushes the look-ahead, and the header carries the original sample count.
+        assert_eq!(bytes.len(), 18 + 101 * (2 + payload_len));
+        let source = filmcraft_codecs::open_bytes(&path, bytes.clone().into()).unwrap();
+        assert_eq!(source.info().duration, duration);
+        let stream = &source.info().audio_streams[0];
+        assert_eq!((stream.codec.as_str(), stream.sample_rate, stream.channels), ("LC3", 48_000, channels));
+        let decoded = source.audio(frames as i64 - 300, 316, 48_000).unwrap();
+        for plane in &decoded.channels {
+            assert_eq!(plane.len(), 316);
+            assert!(plane[..300].iter().all(|s| s.is_finite()));
+            assert!(plane[..300].iter().any(|s| s.abs() > 0.03));
+            assert_eq!(plane[300..], [0.0; 16]);
+        }
+        assert!(filmcraft_codecs::open_bytes(&path, bytes[..bytes.len() - 1].into()).is_err());
+        if let Some(probe) = ffprobe_json(&["-show_streams", "-count_packets"], &path) {
+            let stream = &probe["streams"][0];
+            assert_eq!(stream["codec_name"], "lc3");
+            assert_eq!(stream["sample_rate"], "48000");
+            assert_eq!(stream["channels"], channels);
+            assert_eq!(stream["nb_read_packets"], "101");
+        }
+    }
+}
+
+#[test]
 fn wav_export_honours_explicit_sample_rates() {
     let (project, sequence, sources) = matte([0.0, 0.0, 0.0, 1.0], 64, 36, Some(-6.0));
     let dir = Scratch::new("wav-sample-rates");
@@ -985,6 +1065,357 @@ fn hostile_export_ranges_are_rejected_before_time_arithmetic() {
         assert!(settings.validate().is_err());
         assert!(export_range(&project, seq, &settings).is_err());
         assert!(export(&project, seq, &settings, &sources, &Progress::default()).is_err());
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn evc_mp4_exports_and_decodes_distinct_gops() {
+    if std::env::var_os("FILMCRAFT_XEVE").is_none() || std::env::var_os("FILMCRAFT_XEVD").is_none() {
+        eprintln!("Set FILMCRAFT_XEVE and FILMCRAFT_XEVD to run the MPEG-5 EVC test");
+        return;
+    }
+    let (project, sequence, sources) = matte([0.8, 0.1, 0.05, 1.0], 96, 64, None);
+    let dir = Scratch::new("evc-mp4");
+    let path = dir.path("encoded.mp4");
+    let rate = FrameRate::FPS_24;
+    let settings = ExportSettings {
+        format: Format::from_name("evc").unwrap(),
+        path: path.clone(),
+        range: Some(TimeRange::new(Tick::ZERO, rate.tick_of(8))),
+        keyframe_distance: Some(3),
+        quality: 64,
+        ..Default::default()
+    };
+    assert!(crate::available(settings.format));
+    let report = export(&project, sequence, &settings, &sources, &Progress::default()).unwrap();
+    assert_eq!(report.frames, 8);
+    assert_eq!(report.encoder.as_deref(), Some("XEVE"));
+    let source = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
+    let video = source.info().video.as_ref().unwrap();
+    assert_eq!((video.width, video.height, video.codec.as_str()), (96, 64, "MPEG-5 EVC"));
+    assert_eq!(source.info().duration, rate.tick_of(8));
+    for index in [7, 0, 4, 2, 6] {
+        let picture = source.video_frame(FrameRequest::full(rate.tick_of(index))).unwrap();
+        assert!(matches!(picture.data, filmcraft_frame::PixelData::Yuv16 { bits: 10, .. }));
+        let rgba = picture.to_rgba8();
+        assert!(rgba[0] > 170 && rgba[0] > rgba[2].saturating_add(80), "{index}: {:?}", &rgba[..4]);
+    }
+    if let Some(probe) = ffprobe_json(&["-show_streams", "-count_packets"], &path) {
+        assert_eq!(probe["streams"][0]["codec_name"], "evc");
+        assert_eq!(probe["streams"][0]["codec_tag_string"], "evc1");
+        assert_eq!(probe["streams"][0]["profile"], "Baseline");
+        assert_eq!(probe["streams"][0]["nb_read_packets"], "8");
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn lcevc_mp4_preserves_enhancement_detail_across_seek() {
+    use filmcraft_frame::{Chroma, PixelData, VideoFrame};
+    use filmcraft_media::{MediaError, MediaInfo};
+    if std::env::var_os("FILMCRAFT_LCEVC_ENCODER").is_none() || std::env::var_os("FILMCRAFT_LCEVC_DECODER").is_none() {
+        eprintln!("Set FILMCRAFT_LCEVC_ENCODER and FILMCRAFT_LCEVC_DECODER to run the LCEVC test");
+        return;
+    }
+    struct Detail(MediaInfo);
+    impl MediaSource for Detail {
+        fn info(&self) -> &MediaInfo {
+            &self.0
+        }
+        fn video_frame(&self, req: FrameRequest) -> std::result::Result<Arc<VideoFrame>, MediaError> {
+            let mut rgba = Vec::with_capacity(96 * 64 * 4);
+            let phase = req.time.0.div_euclid(FrameRate::FPS_24.tick_of(1).0).rem_euclid(2);
+            for y in 0..64 {
+                for x in 0..96 {
+                    let v = if (x + y + phase) % 2 == 0 { 216 } else { 36 };
+                    rgba.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            let mut frame = VideoFrame::rgba8(96, 64, rgba);
+            frame.pts = req.time;
+            Ok(Arc::new(frame))
+        }
+        fn audio(&self, _start: i64, _frames: usize, _rate: u32) -> std::result::Result<filmcraft_frame::AudioBuffer, MediaError> {
+            Err(MediaError::NoStream("audio"))
+        }
+    }
+    let (project, sequence, mut sources) = matte([0.5, 0.5, 0.5, 1.0], 96, 64, None);
+    let media = sources.0.values_mut().next().unwrap();
+    *media = Arc::new(Detail(media.info().clone()));
+    let dir = Scratch::new("lcevc-mp4");
+    let path = dir.path("enhanced.mp4");
+    let rate = FrameRate::FPS_24;
+    let settings = ExportSettings {
+        format: Format::from_name("lcevc").unwrap(),
+        path: path.clone(),
+        range: Some(TimeRange::new(Tick::ZERO, rate.tick_of(8))),
+        keyframe_distance: Some(3),
+        quality: 96,
+        ..Default::default()
+    };
+    assert!(crate::available(settings.format));
+    let report = export(&project, sequence, &settings, &sources, &Progress::default()).unwrap();
+    assert_eq!(report.frames, 8);
+    assert_eq!(report.encoder.as_deref(), Some("LCEVC Test Model"));
+    let input = std::fs::read(&path).unwrap();
+    let mp4 = filmcraft_isobmff::open(input.as_slice()).unwrap();
+    assert_eq!(mp4.tracks.len(), 2);
+    assert_eq!(mp4.tracks[1].references, [(filmcraft_isobmff::FourCc(*b"sbas"), vec![mp4.tracks[0].id])]);
+    assert_eq!(mp4.tracks[1].samples.iter().filter(|s| s.is_sync).count(), 3);
+    let source = filmcraft_codecs::open_bytes(&path, input.into()).unwrap();
+    let video = source.info().video.as_ref().unwrap();
+    assert_eq!((video.width, video.height, video.codec.as_str()), (96, 64, "MPEG-5 LCEVC"));
+    assert_eq!(source.info().duration, rate.tick_of(8));
+    for index in [7, 0, 4, 2, 6, 1, 3, 5] {
+        let picture = source.video_frame(FrameRequest::full(rate.tick_of(index))).unwrap();
+        let PixelData::Yuv8 { planes, chroma: Chroma::C420, .. } = &picture.data else {
+            panic!("expected 8-bit 4:2:0 at frame {index}");
+        };
+        assert_eq!(picture.pts, rate.tick_of(index));
+        let even = i16::from(planes[0][30 * 96 + 30]);
+        let odd = i16::from(planes[0][30 * 96 + 31]);
+        let difference = if index % 2 == 0 { even - odd } else { odd - even };
+        assert!(difference > 60, "enhancement detail at frame {index}: {even} vs {odd}");
+    }
+    if let Some(probe) = ffprobe_json(&["-show_streams", "-count_packets"], &path) {
+        assert_eq!(probe["streams"][0]["codec_tag_string"], "avc1");
+        assert_eq!(probe["streams"][0]["width"], 48);
+        assert_eq!(probe["streams"][0]["height"], 32);
+        assert_eq!(probe["streams"][1]["codec_tag_string"], "lvc1");
+        for track in 0..2 {
+            assert_eq!(probe["streams"][track]["nb_read_packets"], "8");
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn ldac_file_exports_and_imports_with_sdk_tools() {
+    if std::env::var_os("FILMCRAFT_LDAC_ENCODER").is_none() || std::env::var_os("FILMCRAFT_LDAC_DECODER").is_none() {
+        eprintln!("Set FILMCRAFT_LDAC_ENCODER and FILMCRAFT_LDAC_DECODER to run the LDAC SDK test");
+        return;
+    }
+    let (project, sequence, sources) = matte([0.0, 0.0, 0.0, 1.0], 64, 36, Some(-9.0));
+    let dir = Scratch::new("ldac-roundtrip");
+    let rate = 48_000;
+    let duration = Tick::from_units(4_096, i64::from(rate));
+    let settings = ExportSettings {
+        format: Format::from_name("ldac").unwrap(),
+        path: dir.path("sound.ldac"),
+        range: Some(TimeRange::new(Tick::ZERO, duration)),
+        audio: AudioSettings { sample_rate: Some(rate), channels: 2, ..Default::default() },
+        ..Default::default()
+    };
+    assert!(crate::available(settings.format));
+    let report = export(&project, sequence, &settings, &sources, &Progress::default()).unwrap();
+    assert_eq!(report.frames, 4_096);
+    let bytes = std::fs::read(&settings.path).unwrap();
+    assert_eq!(filmcraft_codecs::ldac_file::file_header(&bytes), Some((rate, 2)));
+    assert!(bytes.len() > 128);
+
+    let reader = filmcraft_media::reader::FileReader::open(std::path::Path::new(&settings.path)).unwrap();
+    let source =
+        filmcraft_media::reader::open_reader(&settings.path, Arc::new(reader), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers()).unwrap();
+    assert_eq!(source.info().container, "LDAC");
+    assert_eq!(source.info().duration, duration);
+    let info = source.info().audio().unwrap();
+    assert_eq!((info.codec.as_str(), info.sample_rate, info.channels), ("LDAC", rate, 2));
+    let audio = source.audio(512, 2_000, rate).unwrap();
+    assert_eq!(audio.channels.len(), 2);
+    assert_eq!(audio.channels[0].len(), 2_000);
+    assert!(audio.channels[0].iter().any(|p| p.abs() > 0.03));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn av2_ivf_exports_and_reimports_the_full_range() {
+    let (project, sequence, sources) = matte([0.8, 0.1, 0.05, 1.0], 96, 64, Some(-9.0));
+    let dir = Scratch::new("av2-ivf");
+    let path = dir.path("av2.ivf");
+    let rate = FrameRate::FPS_24;
+    let settings = ExportSettings {
+        format: Format::from_name("AV2").unwrap(),
+        path: path.clone(),
+        range: Some(TimeRange::new(Tick::ZERO, rate.tick_of(8))),
+        keyframe_distance: Some(3),
+        quality: 68,
+        ..Default::default()
+    };
+    assert!(!settings.has_audio());
+    let report = export(&project, sequence, &settings, &sources, &Progress::default()).unwrap();
+    assert_eq!(report.frames, 8);
+    assert_eq!(report.encoder.as_deref(), Some("software"));
+    let source = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
+    let info = source.info();
+    assert_eq!(info.container, "IVF");
+    assert_eq!(info.duration, rate.tick_of(8));
+    let video = info.video.as_ref().unwrap();
+    assert_eq!((video.width, video.height, video.codec.as_str()), (96, 64, "AV2"));
+    assert!(info.audio_streams.is_empty());
+    for index in [7, 0, 4, 1] {
+        let picture = source.video_frame(FrameRequest::full(rate.tick_of(index))).unwrap().to_rgba8();
+        assert!(picture[0] > 170 && picture[0] > picture[2].saturating_add(80), "AV2 frame {index}: {:?}", &picture[..4]);
+    }
+    if let Some(avmdec) = std::env::var_os("FILMCRAFT_AVMDEC") {
+        let raw = dir.path("reference.yuv");
+        let verify = std::process::Command::new(avmdec).args(["--rawvideo", "--summary", "-o", &raw, &path]).output().unwrap();
+        assert!(verify.status.success(), "{}", String::from_utf8_lossy(&verify.stderr));
+        assert_eq!(std::fs::metadata(raw).unwrap().len(), 8 * 96 * 64 * 3 / 2);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn av2_ivf_independent_source_matches_avm_on_random_access() {
+    let (Ok(ivf), Some(avmdec)) = (std::env::var("FILMCRAFT_AVM_IVF_FIXTURE"), std::env::var_os("FILMCRAFT_AVMDEC")) else {
+        eprintln!("Set FILMCRAFT_AVM_IVF_FIXTURE and FILMCRAFT_AVMDEC to run the AV2 reference-tool test");
+        return;
+    };
+    let dir = Scratch::new("av2-reference");
+    let yuv = dir.path("reference.yuv");
+    let size = 96 * 64 * 3 / 2;
+    let decode = std::process::Command::new(avmdec).args(["--rawvideo", "-o", &yuv, &ivf]).output().unwrap();
+    assert!(decode.status.success(), "{}", String::from_utf8_lossy(&decode.stderr));
+    let expected = std::fs::read(&yuv).unwrap();
+    assert_eq!(expected.len(), size * 8);
+    let source = filmcraft_codecs::open_bytes(&ivf, std::fs::read(&ivf).unwrap().into()).unwrap();
+    for index in [7, 0, 3, 6, 1, 2, 4, 5] {
+        let f = source.video_frame(FrameRequest::full(FrameRate::FPS_24.tick_of(index as i64))).unwrap();
+        let filmcraft_frame::PixelData::Yuv8 { planes, .. } = &f.data else {
+            panic!("expected 8-bit YUV");
+        };
+        let actual: Vec<u8> = planes.iter().flat_map(|p| p.iter().copied()).collect();
+        assert!(actual == expected[index * size..(index + 1) * size], "AV2 picture {index} differs from AVM");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn vvc_export_mp4_round_trips_video_and_aac() {
+    let (project, sequence, sources) = matte([0.8, 0.1, 0.05, 1.0], 96, 64, Some(-9.0));
+    let dir = Scratch::new("vvc-mp4");
+    let path = dir.path("vvc.mp4");
+    let rate = FrameRate::FPS_24;
+    let settings = ExportSettings {
+        format: Format::from_name("H.266").unwrap(),
+        path: path.clone(),
+        range: Some(TimeRange::new(Tick::ZERO, rate.tick_of(8))),
+        keyframe_distance: Some(3),
+        quality: 62,
+        ..Default::default()
+    };
+    let out = export(&project, sequence, &settings, &sources, &Progress::default()).unwrap();
+    assert_eq!(out.frames, 8);
+    assert_eq!(out.encoder.as_deref(), Some("software"));
+    let source = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
+    let info = source.info().video.as_ref().unwrap();
+    assert_eq!((info.width, info.height, info.codec.as_str()), (96, 64, "H.266 (VVC)"));
+    for index in [7, 0, 4] {
+        let picture = source.video_frame(FrameRequest::full(rate.tick_of(index))).unwrap().to_rgba8();
+        assert!(picture[0] > 170 && picture[0] > picture[2].saturating_add(80), "{index}: {:?}", &picture[..4]);
+    }
+    let audio = source.audio(14_000, 2_000, 48_000).unwrap();
+    assert_eq!(audio.channels.len(), 2);
+    assert!(audio.channels[0].iter().any(|s| s.abs() > 0.03));
+    if let Some(probe) = ffprobe_json(&["-show_streams", "-count_frames"], &path) {
+        assert_eq!(probe["streams"][0]["codec_name"], "vvc");
+        assert_eq!(probe["streams"][0]["codec_tag_string"], "vvc1");
+        assert_eq!(probe["streams"][0]["nb_read_frames"], "8");
+        assert_eq!(probe["streams"][0]["color_space"], "bt709");
+        assert_eq!(probe["streams"][1]["codec_name"], "aac");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn vvc_import_independent_main10_mp4_and_matroska() {
+    let Some(ffmpeg) = filmcraft_testkit::ffmpeg_or_skip("VVC Main 10 import") else { return };
+    if !filmcraft_testkit::ffmpeg_has_encoder(&ffmpeg, "libvvenc") {
+        filmcraft_testkit::oracle::skip("VVC Main 10 import", "ffmpeg lacks libvvenc");
+        return;
+    }
+    let dir = Scratch::new("vvc-main10");
+    let mp4 = dir.path("source.mp4");
+    let mkv = dir.path("source.mkv");
+    let make = std::process::Command::new(&ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=96x64:rate=24",
+            "-frames:v",
+            "8",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-c:v",
+            "libvvenc",
+            "-preset",
+            "faster",
+            &mp4,
+        ])
+        .output()
+        .unwrap();
+    assert!(make.status.success(), "{}", String::from_utf8_lossy(&make.stderr));
+    let remux = std::process::Command::new(&ffmpeg).args(["-v", "error", "-i", &mp4, "-c", "copy", &mkv]).output().unwrap();
+    assert!(remux.status.success(), "{}", String::from_utf8_lossy(&remux.stderr));
+    let oracle = std::process::Command::new(&ffmpeg).args(["-v", "error", "-i", &mp4, "-pix_fmt", "yuv420p10le", "-f", "rawvideo", "-"]).output().unwrap();
+    assert!(oracle.status.success(), "{}", String::from_utf8_lossy(&oracle.stderr));
+    let frame_bytes = 96 * 64 * 3;
+    assert_eq!(oracle.stdout.len(), 8 * frame_bytes);
+    for path in [mp4, mkv] {
+        let source = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
+        assert_eq!(source.info().video.as_ref().unwrap().codec, "H.266 (VVC)");
+        for index in [0, 7, 3, 6, 1, 2, 4, 5] {
+            let picture = source.video_frame(FrameRequest::full(FrameRate::FPS_24.tick_of(index))).unwrap();
+            let filmcraft_frame::PixelData::Yuv16 { planes, bits: 10, .. } = &picture.data else {
+                panic!("expected a 10-bit picture for {path}, frame {index}");
+            };
+            let actual: Vec<u8> = planes.iter().flat_map(|plane| plane.iter().flat_map(|value| value.to_le_bytes())).collect();
+            let at = index as usize * frame_bytes;
+            assert_eq!(actual.len(), frame_bytes);
+            assert!(actual == oracle.stdout[at..at + frame_bytes], "{path}: frame {index} differs from ffmpeg");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn vpx_matroska_exports_and_reimports_vp8_and_vp9() {
+    let (project, sequence, sources) = matte([0.8, 0.1, 0.05, 1.0], 96, 64, Some(-9.0));
+    let dir = Scratch::new("vpx-matroska");
+    let rate = FrameRate::FPS_24;
+    for format in [Format::Vp8, Format::Vp9] {
+        let path = dir.path(&format!("{}.mkv", format.id()));
+        let settings = ExportSettings {
+            format,
+            path: path.clone(),
+            range: Some(TimeRange::new(Tick::ZERO, rate.tick_of(8))),
+            keyframe_distance: Some(3),
+            bitrate_kbps: 500,
+            ..Default::default()
+        };
+        let report = export(&project, sequence, &settings, &sources, &Progress::default()).unwrap();
+        assert_eq!(report.frames, 8);
+        assert_eq!(report.encoder.as_deref(), Some("software"));
+        let source = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
+        let info = source.info().video.as_ref().unwrap();
+        assert_eq!((info.width, info.height), (96, 64));
+        assert_eq!(info.codec.to_ascii_lowercase(), format.id());
+        for index in [7, 0, 4] {
+            let picture = source.video_frame(FrameRequest::full(rate.tick_of(index))).unwrap().to_rgba8();
+            assert!(picture[0] > 170 && picture[0] > picture[2].saturating_add(80), "{format:?} {index}: {:?}", &picture[..4]);
+        }
+        let audio = source.audio(14_000, 2_000, 48_000).unwrap();
+        assert_eq!(audio.channels.len(), 2);
+        assert!(audio.channels[0].iter().any(|s| s.abs() > 0.03));
+        if let Some(probe) = ffprobe_json(&["-show_streams", "-count_frames"], &path) {
+            assert_eq!(probe["streams"][0]["codec_name"], format.id());
+            assert_eq!(probe["streams"][0]["nb_read_frames"], "8");
+            assert_eq!(probe["streams"][1]["codec_name"], "pcm_s16le");
+        }
     }
 }
 
@@ -1375,7 +1806,7 @@ fn a_time_left_reads_like_a_clock() {
 }
 
 #[test]
-fn av1_is_an_mp4_format_that_needs_a_registered_encoder() {
+fn av1_uses_mp4_and_single_pass_vbr() {
     for name in ["av1", "AV1", "av01"] {
         assert_eq!(Format::from_name(name), Some(Format::Av1), "{name}");
     }
@@ -1399,12 +1830,75 @@ fn av1_is_an_mp4_format_that_needs_a_registered_encoder() {
     assert!(e.to_string().contains("two-pass"), "{e}");
     let e = ExportSettings { bitrate_mode: BitrateMode::Crf, ..a.clone() }.validate().unwrap_err();
     assert!(e.to_string().contains("no CRF mode"), "{e}");
-    assert!(!Format::Av1.has_builtin_encoder());
-    assert!(!available(Format::Av1), "nothing registered an encoder for it");
-    let (p, seq, m) = matte([0.0, 0.0, 1.0, 1.0], 160, 96, None);
-    let sc = Scratch::new("av1-missing");
-    let err = export(&p, seq, &ExportSettings { path: sc.path("x.mp4"), include_audio: false, ..a.clone() }, &m, &Progress::default()).unwrap_err().to_string();
-    assert!(err.contains("AV1") && err.contains("encoder not available"), "{err}");
+    let e = ExportSettings { bitrate_mode: BitrateMode::Cbr, ..a }.validate().unwrap_err();
+    assert!(e.to_string().contains("no CBR mode"), "{e}");
+    assert_eq!(available(Format::Av1), cfg!(not(target_arch = "wasm32")));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn av1_mp4_export_round_trips_through_filmcraft() {
+    use filmcraft_media::FrameRequest;
+
+    let (p, seq, sources) = matte([0.0, 0.0, 1.0, 1.0], 160, 96, Some(-12.0));
+    let sc = Scratch::new("av1-roundtrip");
+    let path = sc.path("av1.mp4");
+    let rate = FrameRate::FPS_24;
+    let settings = ExportSettings {
+        path: path.clone(),
+        format: Format::Av1,
+        bitrate_kbps: 300,
+        range: Some(TimeRange::new(Tick::ZERO, rate.tick_of(8))),
+        keyframe_distance: Some(4),
+        max_threads: 2,
+        ..Default::default()
+    };
+    assert_eq!(export(&p, seq, &settings, &sources, &Progress::default()).unwrap().frames, 8);
+    let bytes = std::fs::read(&path).unwrap();
+    let mp4 = filmcraft_isobmff::open(bytes.as_slice()).unwrap();
+    let video = &mp4.tracks[mp4.track_of_kind(filmcraft_isobmff::TrackKind::Video).unwrap()];
+    assert!(matches!(video.codec(), Some(filmcraft_isobmff::CodecConfig::Av1(_))));
+    assert_eq!(video.samples.len(), 8);
+    assert!(video.samples[0].is_sync);
+    assert!(video.samples[4].is_sync);
+    assert!(mp4.track_of_kind(filmcraft_isobmff::TrackKind::Audio).is_some());
+    let source = filmcraft_codecs::open_bytes("av1.mp4", bytes.into()).unwrap();
+    for index in [0, 7, 3] {
+        let decoded = source.video_frame(FrameRequest::full(rate.tick_of(index))).unwrap();
+        assert_eq!((decoded.width, decoded.height), (160, 96));
+        let rgba = decoded.to_rgba8();
+        assert!(rgba[2] > 200 && rgba[0] < 40 && rgba[1] < 40, "{:?}", &rgba[..4]);
+    }
+    if let Some(info) = ffprobe_json(&["-select_streams", "v:0", "-count_frames", "-show_streams"], &path) {
+        assert_eq!(info["streams"][0]["codec_name"], "av1");
+        assert_eq!(info["streams"][0]["nb_read_frames"], "8");
+    }
+}
+
+#[test]
+fn g711_wav_exports_and_reimports_pcma_and_pcmu() {
+    let (project, seq, sources) = matte([0.0, 0.0, 0.0, 1.0], 160, 96, Some(-12.0));
+    let scratch = Scratch::new("g711");
+    for (format, codec, tag) in [(Format::Pcma, "pcm_alaw", 6), (Format::Pcmu, "pcm_mulaw", 7)] {
+        let path = scratch.path(&format!("{}.wav", format.id()));
+        let settings = ExportSettings { format, path: path.clone(), range: Some(TimeRange::new(Tick::ZERO, Tick(TICKS_PER_SECOND))), ..Default::default() };
+        let report = export(&project, seq, &settings, &sources, &Progress::default()).unwrap();
+        assert_eq!(report.bytes, 8_058);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(u16::from_le_bytes(bytes[20..22].try_into().unwrap()), tag);
+        let source = filmcraft_codecs::open_bytes("voice.wav", bytes.into()).unwrap();
+        let info = source.info().audio().unwrap();
+        assert_eq!((info.sample_rate, info.channels), (8_000, 1));
+        let decoded = source.audio(0, 8_000, 8_000).unwrap();
+        assert_eq!(decoded.channels[0].len(), 8_000);
+        let peak = decoded.channels[0].iter().fold(0.0f32, |max, &v| max.max(v.abs()));
+        assert!(peak > 0.1 && peak < 0.5, "{codec}: {peak}");
+        if let Some(info) = ffprobe_json(&["-select_streams", "a:0", "-show_streams"], &path) {
+            assert_eq!(info["streams"][0]["codec_name"], codec);
+            assert_eq!(info["streams"][0]["sample_rate"], "8000");
+            assert_eq!(info["streams"][0]["duration_ts"], 8000);
+        }
+    }
 }
 
 #[test]
@@ -1415,7 +1909,7 @@ fn h265_has_a_built_in_encoder() {
     }
     assert_eq!(Format::from_name(Format::Hevc.id()), Some(Format::Hevc));
     assert_eq!((Format::Hevc.extension(), Format::Hevc.label()), ("mp4", "H.265 (HEVC)"));
-    assert!(Format::ALL.contains(&Format::Hevc) && Format::ALL.len() == 22);
+    assert!(Format::ALL.contains(&Format::Hevc));
     let s: ExportSettings = serde_json::from_value(serde_json::json!({"format": "hevc"})).unwrap();
     assert_eq!(s.format, Format::Hevc);
     assert_eq!(serde_json::to_value(&s).unwrap()["format"], "hevc");
@@ -1839,4 +2333,327 @@ fn gif_output_goes_through_the_reserved_handle_and_a_displaced_path_is_an_error(
     std::fs::write(&path, b"decoy").unwrap();
     assert!(export(&p, seq, &settings, &m, &Progress::default()).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"decoy", "the replaced entry must not be written");
+}
+
+#[test]
+fn mpeg2_elementary_export_round_trips() {
+    let (project, sequence, sources) = matte([0.7, 0.25, 0.1, 1.0], 160, 96, Some(-6.0));
+    let dir = Scratch::new("mpeg2-elementary");
+    let path = dir.path("result.m2v");
+    let rate = FrameRate::new(25, 1);
+    let settings = ExportSettings {
+        format: Format::Mpeg2,
+        path: path.clone(),
+        frame_rate: Some(rate),
+        range: Some(TimeRange::new(Tick::ZERO, rate.tick_of(9))),
+        keyframe_distance: Some(3),
+        ..Default::default()
+    };
+    assert!(crate::available(settings.format));
+    assert!(!settings.has_audio());
+    let report = export(&project, sequence, &settings, &sources, &Progress::default()).unwrap();
+    assert_eq!(report.frames, 9);
+    let source = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
+    let info = source.info();
+    let video = info.video.as_ref().unwrap();
+    assert!(video.codec.contains("MPEG-2"), "{}", video.codec);
+    assert_eq!((video.width, video.height, info.duration), (160, 96, rate.tick_of(9)));
+    assert!(info.audio_streams.is_empty());
+    for i in [8, 0, 5] {
+        let frame = source.video_frame(FrameRequest::full(rate.tick_of(i))).unwrap();
+        assert_eq!(frame.pts, rate.tick_of(i));
+        let filmcraft_frame::PixelData::Yuv8 { planes, .. } = &frame.data else { panic!("MPEG-2 should decode to 8-bit YUV") };
+        assert_eq!(planes[0].len(), 160 * 96);
+        assert!(planes[0].iter().any(|&y| y > 32));
+    }
+    if let Some(probe) = ffprobe_json(&["-show_streams", "-count_frames"], &path) {
+        let stream = &probe["streams"][0];
+        assert_eq!(stream["codec_name"], "mpeg2video");
+        assert_eq!(stream["nb_read_frames"], "9");
+    }
+}
+
+#[test]
+fn alac_export_preserves_pcm_and_the_short_final_packet() {
+    let (project, sequence, sources) = matte([0.0, 0.0, 0.0, 1.0], 64, 36, Some(-6.0));
+    let dir = Scratch::new("alac-lossless");
+    let samples = 9_077;
+    let duration = Tick::from_units(samples, 48_000);
+    let mix = AudioSettings { sample_rate: Some(48_000), channels: 2, bits: 24, ..Default::default() };
+    let mut pcm = Vec::new();
+    for (format, filename) in [(Format::Wav, "ref.wav"), (Format::Alac, "lossless.m4a")] {
+        let path = dir.path(filename);
+        let s = ExportSettings { format, path: path.clone(), range: Some(TimeRange::new(Tick::ZERO, duration)), audio: mix.clone(), ..Default::default() };
+        let r = export(&project, sequence, &s, &sources, &Progress::default()).unwrap();
+        assert_eq!(r.frames, samples as u64);
+        let source = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
+        assert_eq!(source.info().duration, duration);
+        assert_eq!(source.info().audio_streams[0].channels, 2);
+        pcm.push(source.audio(0, samples as usize, 48_000).unwrap().channels);
+    }
+    assert!(pcm[0][0].iter().any(|x| x.abs() > 0.1));
+    assert_eq!(pcm[0], pcm[1]);
+    if let Some(probe) = ffprobe_json(&["-show_streams"], &dir.path("lossless.m4a")) {
+        assert_eq!(probe["streams"][0]["codec_name"], "alac");
+        assert_eq!(probe["streams"][0]["duration_ts"], samples);
+    }
+}
+
+#[test]
+fn dolby_audio_round_trips_in_raw_and_mpeg4() {
+    let (project, sequence, sources) = matte([0.0, 0.0, 0.0, 1.0], 64, 36, Some(-6.0));
+    let dir = Scratch::new("dolby-roundtrip");
+    let samples = 10_077;
+    let duration = Tick::from_units(samples, 48_000);
+    for (format, filename, codec, raw, channels) in [
+        (Format::Ac3, "stereo.ac3", "ac3", true, 2),
+        (Format::Eac3, "stereo.eac3", "eac3", true, 2),
+        (Format::Ac3, "stereo-ac3.m4a", "ac3", false, 2),
+        (Format::Eac3, "surround-eac3.m4a", "eac3", false, 6),
+    ] {
+        let path = dir.path(filename);
+        let s = ExportSettings {
+            format,
+            path: path.clone(),
+            range: Some(TimeRange::new(Tick::ZERO, duration)),
+            audio: AudioSettings { bitrate_kbps: 384, sample_rate: Some(48_000), channels, ..Default::default() },
+            ..Default::default()
+        };
+        let r = export(&project, sequence, &s, &sources, &Progress::default()).unwrap();
+        assert_eq!(r.frames, samples as u64);
+        let source = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
+        let info = source.info();
+        assert_eq!(info.audio_streams[0].sample_rate, 48_000, "{filename}");
+        assert_eq!(info.audio_streams[0].channels, channels, "{filename}");
+        if raw {
+            assert!(info.duration >= duration);
+        } else {
+            assert_eq!(info.duration, duration, "{filename}");
+        }
+        let audio = source.audio(0, samples as usize, 48_000).unwrap();
+        assert_eq!(audio.channels.len(), channels as usize);
+        assert!(audio.channels.iter().flatten().any(|x| x.abs() > 0.05), "{filename}");
+        if let Some(probe) = ffprobe_json(&["-show_streams"], &path) {
+            assert_eq!(probe["streams"][0]["codec_name"], codec, "{filename}");
+            assert_eq!(probe["streams"][0]["channels"], channels, "{filename}");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn vorbis_ogg_export_round_trips() {
+    let (project, sequence, sources) = matte([0.0, 0.0, 0.0, 1.0], 64, 36, Some(-6.0));
+    let dir = Scratch::new("vorbis");
+    let path = dir.path("audio.ogg");
+    let samples = 12_077;
+    let duration = Tick::from_units(samples, 44_100);
+    let settings = ExportSettings {
+        format: Format::Vorbis,
+        path: path.clone(),
+        audio: AudioSettings { sample_rate: Some(44_100), channels: 2, bitrate_kbps: 128, ..Default::default() },
+        range: Some(TimeRange::new(Tick::ZERO, duration)),
+        ..Default::default()
+    };
+    let r = export(&project, sequence, &settings, &sources, &Progress::default()).unwrap();
+    assert_eq!(r.frames, samples as u64);
+    let source = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
+    let info = source.info();
+    assert_eq!(info.duration, duration);
+    assert_eq!((info.audio_streams[0].sample_rate, info.audio_streams[0].channels), (44_100, 2));
+    assert!(info.audio_streams[0].codec.eq_ignore_ascii_case("vorbis"));
+    let audio = source.audio(0, samples as usize, 44_100).unwrap();
+    assert!(audio.channels[0].iter().any(|v| v.abs() > 0.1));
+    if let Some(probe) = ffprobe_json(&["-show_streams"], &path) {
+        assert_eq!(probe["streams"][0]["codec_name"], "vorbis");
+        assert_eq!(probe["streams"][0]["duration_ts"], samples);
+    }
+}
+
+#[test]
+fn jpeg2000_matroska_round_trips_lossless_picture_and_pcm() {
+    let (project, sequence, sources) = matte([0.65, 0.3, 0.18, 1.0], 128, 96, Some(-6.0));
+    let dir = Scratch::new("jpeg2000-mkv");
+    let path = dir.path("result.mkv");
+    let rate = FrameRate::new(25, 1);
+    let settings = ExportSettings {
+        format: Format::Jpeg2000,
+        path: path.clone(),
+        frame_rate: Some(rate),
+        range: Some(TimeRange::new(Tick::ZERO, rate.tick_of(3))),
+        ..Default::default()
+    };
+    let report = export(&project, sequence, &settings, &sources, &Progress::default()).unwrap();
+    assert_eq!(report.frames, 3);
+    let source = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
+    let video = source.info().video.as_ref().unwrap();
+    assert_eq!((video.width, video.height, video.codec.as_str()), (128, 96, "JPEG 2000"));
+    let pipe = crate::pipeline::Pipeline::new(project.clone(), sequence, &settings, false).unwrap();
+    for i in [2, 0, 1] {
+        let frame = source.video_frame(FrameRequest::full(rate.tick_of(i))).unwrap();
+        assert!(frame.to_rgba8() == pipe.frame(i, &sources).0, "JPEG 2000 changed the RGB at frame {i}");
+    }
+    let sound = source.audio(0, 5_000, 48_000).unwrap();
+    assert!(sound.channels[0].iter().any(|s| s.abs() > 0.05));
+}
+
+#[test]
+fn wavpack_export_is_lossless_for_integer_and_float_audio() {
+    let (project, sequence, sources) = matte([0.0, 0.0, 0.0, 1.0], 64, 36, Some(-6.0));
+    let dir = Scratch::new("wavpack-lossless");
+    let samples = 75_123;
+    let duration = Tick::from_units(samples, 48_000);
+    for (bits, float) in [(24, false), (32, true)] {
+        let mut pcm = Vec::new();
+        for (format, extension) in [(Format::Wav, "wav"), (Format::WavPack, "wv")] {
+            let path = dir.path(&format!("{bits}.{extension}"));
+            let audio = AudioSettings { sample_rate: Some(48_000), channels: 2, bits, float, ..Default::default() };
+            let s = ExportSettings { format, path: path.clone(), audio, range: Some(TimeRange::new(Tick::ZERO, duration)), ..Default::default() };
+            assert_eq!(export(&project, sequence, &s, &sources, &Progress::default()).unwrap().frames, samples as u64);
+            let source = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
+            assert_eq!(source.info().duration, duration);
+            pcm.push(source.audio(0, samples as usize, 48_000).unwrap().channels);
+            if format == Format::WavPack
+                && let Some(probe) = ffprobe_json(&["-show_streams"], &path)
+            {
+                assert_eq!(probe["streams"][0]["codec_name"], "wavpack");
+                assert_eq!(probe["streams"][0]["duration_ts"], samples);
+            }
+        }
+        assert!(pcm[0][0].iter().any(|x| x.abs() > 0.1));
+        assert!(pcm[0] == pcm[1], "WavPack differs from {bits}-bit WAV");
+    }
+}
+
+#[test]
+fn wavpack_decodes_audio_with_ape_and_id3_tags() {
+    let settings = wavicle::EncodeParams { channels: 1, sample_rate: 48_000, bits_per_sample: 16 };
+    let mut tagged = wavicle::encode_int(settings, &[-32768, -16384, 0, 16384]).unwrap();
+    let item = b"\x04\0\0\0\0\0\0\0Title\0Test";
+    let mut footer = [0u8; 32];
+    footer[..8].copy_from_slice(b"APETAGEX");
+    footer[8..12].copy_from_slice(&2000u32.to_le_bytes());
+    let tag_size = (item.len() + footer.len()) as u32;
+    footer[12..16].copy_from_slice(&tag_size.to_le_bytes());
+    footer[16..20].copy_from_slice(&1u32.to_le_bytes());
+    footer[20..24].copy_from_slice(&(1u32 << 31).to_le_bytes());
+    let mut header = footer;
+    header[20..24].copy_from_slice(&(0b101u32 << 29).to_le_bytes());
+    tagged.extend_from_slice(&header);
+    tagged.extend_from_slice(item);
+    tagged.extend_from_slice(&footer);
+    let mut id3 = [0u8; 128];
+    id3[..3].copy_from_slice(b"TAG");
+    tagged.extend_from_slice(&id3);
+    let source = filmcraft_codecs::open_bytes("tagged.wv", Arc::from(tagged.as_slice())).unwrap();
+    let samples = source.audio(0, 4, 48_000).unwrap();
+    assert_eq!(samples.channels, vec![vec![-1.0, -0.5, 0.0, 0.5]]);
+    assert_eq!(source.info().file_size, Some(tagged.len() as u64));
+
+    // An unrelated suffix or a tag whose size runs into audio remains an error.
+    let footer_size = tagged.len() - id3.len() - footer.len() + 12;
+    tagged[footer_size..footer_size + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(filmcraft_codecs::open_bytes("invalid.wv", Arc::from(tagged)).is_err());
+}
+
+#[test]
+fn mpeg4_visual_mp4_round_trips_with_aac() {
+    let (project, sequence, sources) = matte([0.7, 0.2, 0.1, 1.0], 128, 96, Some(-6.0));
+    let dir = Scratch::new("mpeg4-visual");
+    let path = dir.path("visual.mp4");
+    let rate = FrameRate::new(25, 1);
+    let settings = ExportSettings {
+        format: Format::Mpeg4Visual,
+        path: path.clone(),
+        frame_rate: Some(rate),
+        range: Some(TimeRange::new(Tick::ZERO, rate.tick_of(8))),
+        ..Default::default()
+    };
+    assert_eq!(export(&project, sequence, &settings, &sources, &Progress::default()).unwrap().frames, 8);
+    let source = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
+    let info = source.info().video.as_ref().unwrap();
+    assert_eq!((info.width, info.height, info.codec.as_str()), (128, 96, "MPEG-4 Visual"));
+    for i in [7, 0, 4] {
+        let picture = source.video_frame(FrameRequest::full(rate.tick_of(i))).unwrap();
+        let rgba = picture.to_rgba8();
+        assert!(rgba[0] > rgba[1] && rgba[1] > rgba[2], "decoded an unexpected picture at {i}");
+    }
+    if let Some(probe) = ffprobe_json(&["-count_frames", "-show_streams"], &path) {
+        assert_eq!(probe["streams"][0]["codec_name"], "mpeg4");
+        assert_eq!(probe["streams"][0]["nb_read_frames"], "8");
+        assert_eq!(probe["streams"][1]["codec_name"], "aac");
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn jpeg_xs_mxf_round_trips_with_pcm() {
+    if !available(Format::JpegXsMxf) {
+        assert!(std::env::var_os("FILMCRAFT_REQUIRE_JPEG_XS").is_none(), "SVT-JPEG-XS encoder is missing");
+        return;
+    }
+    let (project, sequence, sources) = matte([0.2, 0.6, 0.1, 1.0], 128, 96, Some(-6.0));
+    let dir = Scratch::new("jpeg-xs-mxf");
+    let path = dir.path("xs.mxf");
+    let rate = FrameRate::new(25, 1);
+    let settings = ExportSettings {
+        format: Format::JpegXsMxf,
+        path: path.clone(),
+        frame_rate: Some(rate),
+        quality: 100,
+        range: Some(TimeRange::new(Tick::ZERO, rate.tick_of(3))),
+        ..Default::default()
+    };
+    assert_eq!(export(&project, sequence, &settings, &sources, &Progress::default()).unwrap().frames, 3);
+    let source = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
+    let info = source.info().video.as_ref().unwrap();
+    assert_eq!((info.width, info.height, info.codec.as_str()), (128, 96, "JPEG XS"));
+    for i in [2, 0, 1] {
+        let picture = source.video_frame(FrameRequest::full(rate.tick_of(i))).unwrap();
+        assert!(matches!(picture.data, filmcraft_frame::PixelData::Yuv16 { bits: 10, chroma: filmcraft_frame::Chroma::C422, .. }));
+        let rgba = picture.to_rgba8();
+        assert!(rgba[1] > rgba[0] && rgba[0] > rgba[2], "unexpected decoded colour at frame {i}");
+    }
+    assert!(source.audio(0, 4096, 48_000).unwrap().channels[0].iter().any(|&s| s.abs() > 0.05));
+    if let Some(mxf2raw) = std::env::var_os("FILMCRAFT_BMX_MXF2RAW") {
+        let result = std::process::Command::new(mxf2raw).arg("--info").arg(&path).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let info = String::from_utf8_lossy(&result.stdout);
+        assert!(info.contains("JPEGXS_CDCI") && info.contains("WAVE_PCM"), "{info}");
+    }
+}
+
+#[test]
+fn jpeg2000_mxf_round_trips_10_bit_video_and_pcm() {
+    let (project, sequence, sources) = matte([0.15, 0.65, 0.05, 1.0], 128, 96, Some(-6.0));
+    let dir = Scratch::new("jpeg2000-mxf");
+    let path = dir.path("picture.mxf");
+    let rate = FrameRate::FPS_25;
+    let settings = ExportSettings {
+        format: Format::Jpeg2000Mxf,
+        path: path.clone(),
+        frame_rate: Some(rate),
+        range: Some(TimeRange::new(Tick::ZERO, rate.tick_of(4))),
+        ..Default::default()
+    };
+    assert_eq!(export(&project, sequence, &settings, &sources, &Progress::default()).unwrap().frames, 4);
+    let bytes = std::fs::read(&path).unwrap();
+    let source = filmcraft_codecs::open_bytes(&path, bytes.into()).unwrap();
+    let info = source.info().video.as_ref().unwrap();
+    assert_eq!((info.width, info.height, info.codec.as_str()), (128, 96, "JPEG 2000"));
+    assert_eq!(info.pixel_format, "YUV 4:2:2 10-bit");
+    assert_eq!(info.color, filmcraft_color::ColorInfo::REC709);
+    for i in [3, 0, 2, 1] {
+        let picture = source.video_frame(FrameRequest::full(rate.tick_of(i))).unwrap();
+        assert!(matches!(picture.data, filmcraft_frame::PixelData::Yuv16 { bits: 10, chroma: filmcraft_frame::Chroma::C422, .. }));
+        let p = picture.to_rgba8();
+        assert!(p[1] > p[0] && p[0] > p[2], "unexpected colour at frame {i}");
+    }
+    assert!(source.audio(0, 4096, 48_000).unwrap().channels[0].iter().any(|&s| s.abs() > 0.05));
+    if let Some(probe) = ffprobe_json(&["-count_frames", "-show_streams"], &path) {
+        assert_eq!(probe["streams"][0]["codec_name"], "jpeg2000");
+        assert_eq!(probe["streams"][0]["pix_fmt"], "yuv422p10le");
+        assert_eq!(probe["streams"][0]["nb_read_frames"], "4");
+        assert!(probe["streams"][1]["codec_name"].as_str().is_some_and(|c| c.starts_with("pcm_s")));
+    }
 }

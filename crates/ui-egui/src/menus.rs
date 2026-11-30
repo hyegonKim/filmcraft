@@ -176,6 +176,16 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("app.settings.plugins", "Plugins…", ["Edit", "Preferences"], None),
     uic!("app.settings.timeline", "Timeline…", ["Edit", "Preferences"], None),
     uic!("app.settings.trim", "Trim…", ["Edit", "Preferences"], None),
+    uic!("movavi.quick.montageWizard", "Montage Wizard…", ["Sequence", "Movavi Quick Actions"], None),
+    uic!("movavi.quick.removeSilence", "Remove Silence", ["Sequence", "Movavi Quick Actions"], None),
+    uic!("movavi.quick.detectBeats", "Detect Beats", ["Sequence", "Movavi Quick Actions"], None),
+    uic!("movavi.quick.superSpeedTrim", "SuperSpeed Lossless Trim", ["Sequence", "Movavi Quick Actions"], None),
+    uic!("movavi.quick.fastTrackToggle", "FastTrack HD Proxy", ["Sequence", "Movavi Quick Actions"], None),
+    uic!("effects.favorites.toggleFilter", "Show Favorites Only", [], None),
+    uic!("effects.favorites.toggle", "Toggle Effect Favorite", [], None),
+    uic!("movavi.aspectMismatch.inspect", "Check Aspect Ratio Mismatch", [], None),
+    uic!("movavi.aspectMismatch.verticalFix", "Apply Blurred Backdrop (Vertical Fix)", [], None),
+    uic!("movavi.aspectMismatch.changeTo9x16", "Change Sequence to 9:16", [], None),
 ];
 
 pub fn panel_command_id(p: PanelKind) -> String {
@@ -385,6 +395,12 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
         return r;
     }
     if let Some(r) = crate::panels::monitor_view::route(app, id, &params) {
+        if let Err(e) = &r {
+            app.ui.status = e.clone();
+        }
+        return r;
+    }
+    if let Some(r) = crate::movavi_ui::route(app, id, &params) {
         if let Err(e) = &r {
             app.ui.status = e.clone();
         }
@@ -705,6 +721,12 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
         if let Some(path) = path {
             saved_status(app, id, &path);
         }
+        if id == "file.import"
+            && let Ok(v) = &r
+            && let Some(first) = v["items"].as_array().and_then(|a| a.first()).and_then(Value::as_u64)
+        {
+            let _ = app.ui.movavi.check_item_aspect_mismatch(&app.session, filmcraft_project::ItemId(first));
+        }
     }
     if r.is_ok() && matches!(id, "playhead.start" | "playhead.end") {
         crate::panels::timeline::reveal_playhead(app, ctx);
@@ -981,6 +1003,9 @@ pub fn menu_items(app: &FilmcraftApp) -> Vec<MenuItem> {
             _ => {}
         }
         if let Some(on) = engine_toggle(&app.session, &it.id) {
+            it.checked = Some(on);
+        }
+        if let Some(on) = crate::movavi_ui::menu_checked(app, &it.id) {
             it.checked = Some(on);
         }
         if it.id.starts_with("view.") {

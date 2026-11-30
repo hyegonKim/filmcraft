@@ -80,9 +80,10 @@ fn the_float_shelf_is_empty_when_a_standalone_export_ends_however_it_ended() {
     assert!(export(&p, seq, &settings(Format::ProRes, "b.mov"), &sources, &cancelled).is_err());
     check("a cancelled video");
 
-    // an encoder that is not there (AV1 is hardware-only): the pipeline was built, the export never started
+    // An encoder that declines non-square pixels after the pipeline was built.
     leave_something();
-    assert!(export(&p, seq, &settings(Format::Av1, "c.mp4"), &sources, &Progress::default()).is_err());
+    let invalid = ExportSettings { pixel_aspect: Some((4, 3)), ..settings(Format::Av1, "c.mp4") };
+    assert!(export(&p, seq, &invalid, &sources, &Progress::default()).is_err());
     check("an export that could not start");
 
     // stepped by the host (the web build), dropped half way: 6 frames of 24

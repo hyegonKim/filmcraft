@@ -1,8 +1,8 @@
 //! MXF media source (`craft_media::mxf` demux, GOP-aware video via [`crate::gop`]).
 //!
 //! - Video: H.264 / AVC-Intra (Annex B byte stream, our decoder), MPEG-2 (D-10 / IMX, XDCAM HD /
-//!   HD422; our decoder), VC-3 (DNxHD/DNxHR) and ProRes through the decoder factories. Other
-//!   codings (JPEG 2000, DV, MPEG-4 visual…) are identified and reported as unsupported; the file
+//!   HD422; our decoder), VC-3 (DNxHD/DNxHR), ProRes, MPEG-4 Visual, and frame-wrapped JPEG 2000 and JPEG XS. Other
+//!   codings (DV…) are identified and reported as unsupported; the file
 //!   still opens so its audio can be used.
 //! - Presentation order: the index table's temporal offsets; for AVC whose index marks B pictures
 //!   but carries no temporal offsets, the picture order counts of the slice headers (8.2.1).
@@ -211,6 +211,34 @@ fn avc_order_from_samples(r: &dyn filmcraft_media::ByteReader, samples: &[craft_
 const AVC_ORDER_HEAD: usize = 2 << 10;
 const AVC_ORDER_HEAD_MAX: usize = 16 << 10;
 
+fn resolve_avc_display_order(
+    name: &str,
+    reader: &dyn filmcraft_media::ByteReader,
+    samples: &[craft_media::mxf::Sample],
+    vorder: &mut Vec<usize>,
+    vpts: &mut Vec<i64>,
+) -> crate::Result<()> {
+    // Only the slice headers are needed. The first picture of a stream has its
+    // parameter sets and SEI in front of the slice, so read a short head of every
+    // picture first and the long one only if some slice header does not fit.
+    let order = match avc_order_from_samples(reader, samples, AVC_ORDER_HEAD)? {
+        Some(o) => Some(o),
+        None if samples.iter().all(|s| s.size as usize <= AVC_ORDER_HEAD) => None,
+        None => avc_order_from_samples(reader, samples, AVC_ORDER_HEAD_MAX)?,
+    };
+    match order {
+        Some(pts) => {
+            *vorder = vec![0; pts.len()];
+            for (s, &d) in pts.iter().enumerate() {
+                vorder[d as usize] = s;
+            }
+            *vpts = pts;
+        }
+        None => log::warn!("{name}: B pictures without temporal offsets and unreadable picture order: using stored order"),
+    }
+    Ok(())
+}
+
 impl MxfSource {
     pub fn open(name: &str, bytes: Arc<[u8]>) -> crate::Result<Self> {
         Self::open_reader(name, Arc::new(filmcraft_media::reader::MemReader(bytes)))
@@ -249,24 +277,7 @@ impl MxfSource {
             vpts = t.samples.iter().map(|s| s.pts).collect();
             vorder = t.display_order.clone();
             if t.needs_reorder && matches!(t.codec, Codec::Avc { .. }) {
-                // Only the slice headers are needed. The first picture of a stream has its
-                // parameter sets and SEI in front of the slice, so read a short head of every
-                // picture first and the long one only if some slice header does not fit.
-                let order = match avc_order_from_samples(&*bytes.0, &t.samples, AVC_ORDER_HEAD)? {
-                    Some(o) => Some(o),
-                    None if t.samples.iter().all(|s| s.size as usize <= AVC_ORDER_HEAD) => None,
-                    None => avc_order_from_samples(&*bytes.0, &t.samples, AVC_ORDER_HEAD_MAX)?,
-                };
-                match order {
-                    Some(pts) => {
-                        vorder = vec![0; pts.len()];
-                        for (s, &d) in pts.iter().enumerate() {
-                            vorder[d as usize] = s;
-                        }
-                        vpts = pts;
-                    }
-                    None => log::warn!("{name}: B pictures without temporal offsets and unreadable picture order: using stored order"),
-                }
+                resolve_avc_display_order(name, &*bytes.0, &t.samples, &mut vorder, &mut vpts)?;
             }
             vfirst = t.first_edit_unit().min(vorder.len() as i64);
             let avail = vorder.len() as i64 - vfirst;
@@ -289,7 +300,15 @@ impl MxfSource {
             } else {
                 (1, 1)
             };
+            let jpeg2000 = if t.codec == Codec::Jpeg2000 { crate::jpeg2000::mxf_layout(t) } else { None };
             let codec = match t.codec {
+                _ if crate::jpeg_xs::is_frame_wrapped(t) => "JPEG XS".into(),
+                Codec::Jpeg2000 if jpeg2000.is_some() => "JPEG 2000".into(),
+                Codec::Jpeg2000 => {
+                    unsupported = Some("JPEG 2000 MXF requires progressive frame-wrapped YCbCr or 8-bit RGB".into());
+                    "JPEG 2000 (unsupported)".into()
+                }
+                Codec::Mpeg4Visual => "MPEG-4 Visual".into(),
                 Codec::Vc3 => file
                     .read_sample(&bytes, vi, 0)
                     .ok()
@@ -326,9 +345,30 @@ impl MxfSource {
                 mpeg2_header = header.clone();
             }
             let mut color = filmcraft_color::ColorInfo { matrix: filmcraft_frame::default_matrix(w, h), ..filmcraft_color::ColorInfo::REC709 };
-            if p.full_range() {
-                color.range = filmcraft_color::Range::Full;
-                explicit_color = Some(color);
+            let mut color_assumed = filmcraft_color::ColorAssumed::ALL;
+            match jpeg2000 {
+                Some(crate::jpeg2000::MxfLayout::Rgb8) => {
+                    pixel_format = "RGB 8-bit".into();
+                    color = filmcraft_color::ColorInfo::SRGB_FULL;
+                }
+                Some(crate::jpeg2000::MxfLayout::Yuv(_)) => {
+                    let (primaries, transfer, matrix) = p.color_codes();
+                    let range = p.black_ref_level.zip(p.white_ref_level).map(|_| p.full_range());
+                    let codes = [crate::stream_color::ColorCodes {
+                        primaries: primaries.unwrap_or(2),
+                        transfer: transfer.unwrap_or(2),
+                        matrix: matrix.unwrap_or(2),
+                        full_range: range,
+                    }];
+                    color = crate::stream_color::resolve(w, h, &codes);
+                    color_assumed = crate::stream_color::assumed(&codes);
+                    explicit_color = Some(color);
+                }
+                None if p.full_range() => {
+                    color.range = filmcraft_color::Range::Full;
+                    explicit_color = Some(color);
+                }
+                None => {}
             }
             let secs = vcount as f64 / rate.as_f64().max(1e-9);
             let bytes_total: u64 = t.samples.iter().map(|s| s.size as u64).sum();
@@ -343,7 +383,7 @@ impl MxfSource {
                 has_alpha: p.alpha_depth > 0,
                 bitrate: (secs > 0.0).then(|| (bytes_total as f64 * 8.0 / (t.samples.len().max(1) as f64 / rate.as_f64().max(1e-9))) as u64),
                 hdr: None,
-                color_assumed: Some(filmcraft_color::ColorAssumed::ALL),
+                color_assumed: Some(color_assumed),
             });
         }
         // Audio: all PCM sound tracks of the first track's rate, channels in track order
@@ -448,6 +488,10 @@ impl VideoSamples for MxfVideo<'_> {
         usize::try_from(t).ok().and_then(|t| self.src.vorder.get(t).copied())
     }
     fn read(&self, i: usize) -> crate::Result<Vec<u8>> {
+        let track = &self.src.file.tracks[self.track];
+        if track.codec == Codec::Jpeg2000 && track.samples.get(i).is_some_and(|s| u64::from(s.size) > crate::jpeg2000::MAX_MXF_PACKET_BYTES) {
+            return Err(CodecError::Decode("JPEG 2000 MXF packet exceeds the size limit".into()));
+        }
         self.src.file.read_sample(&self.src.bytes, self.track, i).map_err(|e| CodecError::Container(e.to_string()))
     }
     fn make_decoder(&self) -> crate::Result<Box<dyn VideoDecoder>> {
@@ -458,6 +502,9 @@ impl VideoSamples for MxfVideo<'_> {
         let v = self.src.info.video.as_ref().ok_or_else(|| CodecError::Unsupported("no video track".into()))?;
         let (w, h) = (v.width.min(u16::MAX as u32) as u16, v.height.min(u16::MAX as u32) as u16);
         match t.codec {
+            _ if crate::jpeg_xs::is_frame_wrapped(t) => Ok(Box::new(crate::jpeg_xs::JpegXsDecoder { width: v.width, height: v.height, color: v.color })),
+            Codec::Jpeg2000 => crate::jpeg2000::mxf_decoder(t, v),
+            Codec::Mpeg4Visual => crate::mpeg4_visual::decoder(Some((v.width, v.height)), &[]),
             Codec::Avc { .. } => Ok(Box::new(crate::video::H264Decoder::annexb())),
             Codec::Mpeg2 => Ok(Box::new(crate::video::Mpeg2Decoder::new(self.src.mpeg2_header.clone()))),
             Codec::Vc3 => make_video_decoder(&SampleEntry::dnx(FourCc(*b"AVdh"), w, h)),

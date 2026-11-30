@@ -1,4 +1,4 @@
-//! Minimal WAV (RIFF/RF64 PCM 8/16/24/32-bit int, 32/64-bit float) source, with the Broadcast Wave
+//! Minimal WAV (RIFF/RF64 PCM integers and floats, and G.711 A-law and μ-law), with the Broadcast Wave
 //! start time: `bext` TimeReference (EBU Tech 3285), else iXML `BWF_TIME_REFERENCE_LOW/HIGH`. The
 //! full `riff` crate (all BWF metadata, AIFF) will replace this.
 
@@ -35,7 +35,7 @@ pub struct WavSource {
     frames: u64,
     channels: usize,
     bits: u16,
-    float: bool,
+    tag: u16,
     rate: u32,
     time_reference: Option<u64>,
 }
@@ -45,6 +45,21 @@ fn le16(b: &[u8], o: usize) -> u16 {
 }
 fn le32(b: &[u8], o: usize) -> u32 {
     b.get(o..o.saturating_add(4)).and_then(|s| s.try_into().ok()).map_or(0, u32::from_le_bytes)
+}
+
+// ITU-T G.711 (11/1988), Tables 1 and 2. Expand to signed 16-bit PCM units.
+fn decode_alaw(code: u8) -> f32 {
+    let code = i32::from(code ^ 0x55);
+    let segment = (code >> 4) & 7;
+    let mantissa = (code & 15) << 4;
+    let amplitude = if segment == 0 { mantissa + 8 } else { (mantissa + 264) << (segment - 1) };
+    (if code & 128 == 0 { -amplitude } else { amplitude }) as f32 / 32_768.0
+}
+
+fn decode_mulaw(code: u8) -> f32 {
+    let code = i32::from(!code);
+    let amplitude = ((((code & 15) << 3) + 132) << ((code >> 4) & 7)) - 132;
+    (if code & 128 == 0 { amplitude } else { -amplitude }) as f32 / 32_768.0
 }
 
 impl WavSource {
@@ -114,14 +129,12 @@ impl WavSource {
         }
         let (tag, ch, rate, bits) = fmt.ok_or_else(|| MediaError::Decode(format!("{name}: missing fmt chunk")))?;
         let (off, dlen) = data.ok_or_else(|| MediaError::Decode(format!("{name}: missing data chunk")))?;
-        let float = tag == 3;
-        if !(tag == 1 || float)
-            || ch == 0
-            || rate == 0
-            || u32::from(ch) > crate::MAX_AUDIO_CHANNELS
-            || rate > crate::MAX_AUDIO_SAMPLE_RATE
-            || !matches!(bits, 8 | 16 | 24 | 32 | 64)
-        {
+        let supported = match tag {
+            1 | 3 => matches!(bits, 8 | 16 | 24 | 32 | 64),
+            6 | 7 => bits == 8,
+            _ => false,
+        };
+        if !supported || ch == 0 || rate == 0 || u32::from(ch) > crate::MAX_AUDIO_CHANNELS || rate > crate::MAX_AUDIO_SAMPLE_RATE {
             return Err(MediaError::Unsupported(format!("{name}: WAV format tag {tag}, {bits} bits")));
         }
         let frame_bytes = u64::from(ch) * u64::from(bits / 8);
@@ -135,7 +148,13 @@ impl WavSource {
             audio_streams: vec![AudioStreamInfo {
                 sample_rate: rate,
                 channels: ch as u32,
-                codec: if float { "PCM float".into() } else { "PCM".into() },
+                codec: match tag {
+                    3 => "PCM float",
+                    6 => "G.711 A-law",
+                    7 => "G.711 μ-law",
+                    _ => "PCM",
+                }
+                .into(),
                 bits_per_sample: Some(bits as u32),
             }],
             container: if time_reference.is_some() { "Broadcast WAV".into() } else { "WAV".into() },
@@ -149,7 +168,7 @@ impl WavSource {
             let d = rate as i128 * r.den as i128;
             info.start_timecode = (n + d / 2).checked_div(d).and_then(|t| i64::try_from(t).ok());
         }
-        Ok(Self { info, reader, data_off: off, frames, channels: ch as usize, bits, float, rate, time_reference })
+        Ok(Self { info, reader, data_off: off, frames, channels: ch as usize, bits, tag, rate, time_reference })
     }
 
     /// Broadcast Wave start time: samples since midnight.
@@ -176,13 +195,15 @@ impl WavSource {
         let bps = self.bits as usize / 8;
         let o = (frame * self.channels + ch) * bps;
         let Some(b) = block.get(o..o.saturating_add(bps)) else { return 0.0 };
-        match (self.bits, self.float, b) {
+        match (self.bits, self.tag, b) {
+            (8, 6, &[a]) => decode_alaw(a),
+            (8, 7, &[a]) => decode_mulaw(a),
             (8, _, &[a]) => (a as f32 - 128.0) / 128.0,
             (16, _, &[a, b]) => i16::from_le_bytes([a, b]) as f32 / 32768.0,
             (24, _, &[a, b, c]) => ((i32::from_le_bytes([0, a, b, c]) >> 8) as f32) / 8_388_608.0,
-            (32, false, &[a, b, c, d]) => i32::from_le_bytes([a, b, c, d]) as f32 / 2_147_483_648.0,
-            (32, true, &[a, b, c, d]) => f32::from_le_bytes([a, b, c, d]),
-            (64, true, b) => f64::from_le_bytes(b.try_into().unwrap_or([0; 8])) as f32,
+            (32, 1, &[a, b, c, d]) => i32::from_le_bytes([a, b, c, d]) as f32 / 2_147_483_648.0,
+            (32, 3, &[a, b, c, d]) => f32::from_le_bytes([a, b, c, d]),
+            (64, 3, b) => f64::from_le_bytes(b.try_into().unwrap_or([0; 8])) as f32,
             _ => 0.0,
         }
     }

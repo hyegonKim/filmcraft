@@ -17,13 +17,8 @@ use crate::icons::{self, Icon};
 use crate::theme::Tokens;
 
 pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
-    let t = app.tokens;
-    let sr = Rect::from_min_size(rect.min + vec2(8.0, 6.0), vec2(rect.width() - 16.0, 22.0));
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sr));
-    let mut q = app.ui.effects_search.clone();
-    crate::widgets::search_field(&mut child, &mut q, tl!("Search effects"), sr.width(), &t);
-    app.ui.effects_search = q.clone();
-    let body = Rect::from_min_max(pos2(rect.min.x, sr.max.y + 6.0), rect.max);
+    let (q, top_bottom) = draw_search_and_favorites_bar(app, ui, rect);
+    let body = Rect::from_min_max(pos2(rect.min.x, top_bottom + 6.0), rect.max);
     // wide panel: the tree on the left, the Color Grading Presets thumbnail grid on the right
     let grid_area = (body.width() > 640.0).then(|| Rect::from_min_max(pos2(body.min.x + 300.0, body.min.y), body.max));
     let body = match grid_area {
@@ -33,6 +28,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt("fx-body"));
     bui.set_clip_rect(body);
     let filter = q.trim();
+    let fav_only = app.ui.movavi.favorites_only;
     let defs = filmcraft_project::effect_defs();
     // folder tree: top-level categories in Premiere's order
     let tops = filmcraft_project::vtransition::EFFECT_TOP_FOLDERS;
@@ -41,30 +37,10 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let mut set_default: Option<String> = None;
     let mut preset_action: Option<(String, String)> = None;
     egui::ScrollArea::vertical().id_salt("fx-scroll").auto_shrink([false, false]).show(&mut bui, |ui| {
+        draw_favorite_suggestions(app, ui);
         for &top in tops {
             if top == "Presets" {
-                let was_open = !filter.is_empty() || app.ui.expanded_fx.iter().any(|k| k == top);
-                let any = app.session.presets.all().iter().any(|p| crate::i18n::matches_query(&p.name, filter));
-                if any && presets_folder_row(app, ui, top, 0, filter, &mut preset_action) {
-                    // Opening the bin detects files dropped into `<data dir>/Effect Presets`
-                    // while the app was running. Unchanged files are skipped by the scan.
-                    if !was_open {
-                        match app.session.execute("presets.scan", json!({})) {
-                            Ok(v) => {
-                                let imported = v["imported"].as_u64().unwrap_or(0);
-                                let removed = v["removed"].as_u64().unwrap_or(0);
-                                if imported > 0 || removed > 0 {
-                                    app.ui.status =
-                                        tlf!("Preset library updated: {imported} loaded, {removed} removed", imported = imported, removed = removed);
-                                } else if let Some(e) = v["errors"].as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) {
-                                    app.ui.status = e.to_string();
-                                }
-                            }
-                            Err(e) => app.ui.status = e.to_string(),
-                        }
-                    }
-                    preset_action = crate::panels::presets::folder_rows(app, ui, filter).or(preset_action.take());
-                }
+                show_presets_top_folder(app, ui, top, filter, &mut preset_action);
                 continue;
             }
             if top == filmcraft_project::vtransition::COLOR_PRESETS_FOLDER_KEY {
@@ -73,16 +49,19 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 }
                 continue;
             }
-            let mut items: Vec<_> = defs.iter().filter(|d| d.category.first() == Some(&top)).filter(|d| matches_effect(d, filter)).collect();
+            let mut items: Vec<_> = defs
+                .iter()
+                .filter(|d| d.category.first() == Some(&top))
+                .filter(|d| matches_effect(d, filter) && (!fav_only || app.ui.movavi.is_favorite(d.id)))
+                .collect();
             // Premiere lists effect folders and effects alphabetically (obsolete ones last)
             if top == "Video Effects" || top == "Legacy" {
                 items.sort_by_key(|d| (d.category.get(1) == Some(&"Obsolete"), d.category.get(1).copied().unwrap_or(""), d.name.to_ascii_lowercase()));
             }
-            if !filter.is_empty() && items.is_empty() {
+            if (!filter.is_empty() || fav_only) && items.is_empty() {
                 continue;
             }
-            let open = folder_row(app, ui, top, 0, filter);
-            if !open {
+            if !folder_row(app, ui, top, 0, filter) {
                 continue;
             }
             // Sub-folders in definition order; loose items (no sub-folder, e.g. Audio Effects ▸
@@ -101,42 +80,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 if !s.is_empty() && !folder_row(app, ui, &key, 1, filter) {
                     continue;
                 }
+                let depth = if s.is_empty() { 1 } else { 2 };
                 for d in items.iter().filter(|d| sub(d) == s) {
-                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click_and_drag());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(r, 0.0, t.hover);
-                    }
-                    // inside the top folder, or inside its sub-folder
-                    let x = r.min.x + tree_x(if s.is_empty() { 1 } else { 2 }) + 30.0;
-                    let icon_r = Rect::from_center_size(pos2(x - 12.0, r.center().y), vec2(13.0, 13.0));
-                    let is_tr = matches!(d.kind, filmcraft_project::EffectKind::VideoTransition | filmcraft_project::EffectKind::AudioTransition);
-                    ui.painter().rect_stroke(icon_r, 2.0, egui::Stroke::new(1.0, t.text_dim), egui::StrokeKind::Inside);
-                    if is_tr {
-                        ui.painter().line_segment([icon_r.left_bottom(), icon_r.right_top()], egui::Stroke::new(1.0, t.text_dim));
-                    } else {
-                        ui.painter().text(icon_r.center(), Align2::CENTER_CENTER, "fx", Tokens::ui(8.0), t.text_dim);
-                    }
-                    ui.painter().text(pos2(x, r.center().y), Align2::LEFT_CENTER, crate::i18n::t(d.name), Tokens::ui(12.0), t.text);
-                    // badges: accelerated / 32-bit / YUV
-                    let mut bx = r.max.x - 8.0;
-                    for (on, label) in [(d.yuv, "YUV"), (d.float32, "32"), (d.accelerated, "⚡")] {
-                        if on {
-                            let br = Rect::from_min_size(pos2(bx - 22.0, r.min.y + 3.0), vec2(20.0, 14.0));
-                            ui.painter().rect_filled(br, 2.0, t.field_border);
-                            ui.painter().text(br.center(), Align2::CENTER_CENTER, label, Tokens::ui(8.5), t.text_dim);
-                            bx -= 24.0;
-                        }
-                    }
-                    app.auto.add(&format!("effects.item.{}", d.id), r, d.name);
-                    if resp.drag_started_by(egui::PointerButton::Primary) {
-                        crate::panels::start_drag_effect(ui, d.id);
-                    }
-                    if resp.double_clicked() {
-                        apply = Some(d.id.to_string());
-                    }
-                    if is_tr && transition_menu(app, &resp) {
-                        set_default = Some(d.id.to_string());
-                    }
+                    draw_effect_leaf(app, ui, d, depth, &mut apply, &mut set_default);
                 }
             }
         }
@@ -146,13 +92,147 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     {
         lumetri_apply = Some(name);
     }
-    if let Some(name) = lumetri_apply
-        && let Err(e) = app.session.execute("lumetri.applyPreset", json!({"name": name}))
-    {
-        app.ui.status = e.to_string();
+    finish_effect_actions(app, ui.ctx(), lumetri_apply, preset_action, set_default, apply);
+}
+
+fn draw_search_and_favorites_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) -> (String, f32) {
+    let t = app.tokens;
+    let bar_w = (rect.width() - 16.0).max(40.0);
+    let search_w = (bar_w - 26.0).max(24.0);
+    let sr = Rect::from_min_size(rect.min + vec2(8.0, 6.0), vec2(search_w, 22.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sr));
+    let mut q = app.ui.effects_search.clone();
+    crate::widgets::search_field(&mut child, &mut q, tl!("Search effects"), sr.width(), &t);
+    app.ui.effects_search = q.clone();
+
+    let star_r = Rect::from_min_size(pos2(sr.max.x + 4.0, sr.min.y), vec2(22.0, 22.0));
+    let mut star_ui = ui.new_child(egui::UiBuilder::new().max_rect(star_r));
+    let fav_on = app.ui.movavi.favorites_only;
+    let tip = tl!("Show Favorites Only");
+    let star_resp = crate::theme_favorites::star(&mut star_ui, fav_on, true, t.accent, tip);
+    app.auto.add("effects.favoritesOnly", star_resp.rect, "Show Favorites Only");
+    if star_resp.clicked() {
+        app.ui.movavi.favorites_only = !fav_on;
+    }
+    (q, sr.max.y)
+}
+
+fn draw_favorite_suggestions(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+    let Some(id) = app.ui.movavi.suggested_favorites.iter().next().cloned() else {
+        return;
+    };
+    let name = filmcraft_project::find_effect(&id).map_or(id.as_str(), |d| d.name);
+    ui.horizontal(|ui| {
+        ui.label(tlf!("Add `{name}` to Favorites?", name = crate::i18n::t(name)));
+        let add_btn = ui.small_button(tl!("Add ★"));
+        app.auto.add("effects.favoriteSuggestion.accept", add_btn.rect, "Add Favorite");
+        if add_btn.clicked() {
+            app.ui.movavi.accept_suggestion(&id);
+        }
+        let dim_btn = ui.small_button(tl!("Dismiss"));
+        app.auto.add("effects.favoriteSuggestion.dismiss", dim_btn.rect, "Dismiss Favorite Suggestion");
+        if dim_btn.clicked() {
+            app.ui.movavi.dismiss_suggestion(&id);
+        }
+    });
+}
+
+fn show_presets_top_folder(app: &mut FilmcraftApp, ui: &mut egui::Ui, top: &str, filter: &str, preset_action: &mut Option<(String, String)>) {
+    let fav_only = app.ui.movavi.favorites_only;
+    let was_open = !filter.is_empty() || fav_only || app.ui.expanded_fx.iter().any(|k| k == top);
+    let any = app.session.presets.all().iter().any(|p| crate::i18n::matches_query(&p.name, filter) && (!fav_only || app.ui.movavi.is_favorite(&p.name)));
+    if any && presets_folder_row(app, ui, top, 0, filter, preset_action) {
+        if !was_open {
+            scan_presets_on_open(app);
+        }
+        *preset_action = crate::panels::presets::folder_rows(app, ui, filter).or(preset_action.take());
+    }
+}
+
+fn scan_presets_on_open(app: &mut FilmcraftApp) {
+    match app.session.execute("presets.scan", json!({})) {
+        Ok(v) => {
+            let imported = v["imported"].as_u64().unwrap_or(0);
+            let removed = v["removed"].as_u64().unwrap_or(0);
+            if imported > 0 || removed > 0 {
+                app.ui.status = tlf!("Preset library updated: {imported} loaded, {removed} removed", imported = imported, removed = removed);
+            } else if let Some(e) = v["errors"].as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) {
+                app.ui.status = e.to_string();
+            }
+        }
+        Err(e) => app.ui.status = e.to_string(),
+    }
+}
+
+fn draw_effect_leaf(
+    app: &mut FilmcraftApp,
+    ui: &mut egui::Ui,
+    d: &filmcraft_project::EffectDef,
+    depth: usize,
+    apply: &mut Option<String>,
+    set_default: &mut Option<String>,
+) {
+    let t = app.tokens;
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click_and_drag());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 0.0, t.hover);
+    }
+    let x = r.min.x + tree_x(depth) + 30.0;
+    let icon_r = Rect::from_center_size(pos2(x - 12.0, r.center().y), vec2(13.0, 13.0));
+    let is_tr = matches!(d.kind, filmcraft_project::EffectKind::VideoTransition | filmcraft_project::EffectKind::AudioTransition);
+    ui.painter().rect_stroke(icon_r, 2.0, egui::Stroke::new(1.0, t.text_dim), egui::StrokeKind::Inside);
+    if is_tr {
+        ui.painter().line_segment([icon_r.left_bottom(), icon_r.right_top()], egui::Stroke::new(1.0, t.text_dim));
+    } else {
+        ui.painter().text(icon_r.center(), Align2::CENTER_CENTER, "fx", Tokens::ui(8.0), t.text_dim);
+    }
+    ui.painter().text(pos2(x, r.center().y), Align2::LEFT_CENTER, crate::i18n::t(d.name), Tokens::ui(12.0), t.text);
+    // badges: favorite ★ / accelerated / 32-bit / YUV
+    let mut bx = r.max.x - 8.0;
+    let is_fav = app.ui.movavi.is_favorite(d.id);
+    if is_fav {
+        ui.painter().text(pos2(bx - 6.0, r.center().y), Align2::CENTER_CENTER, "★", Tokens::ui(10.5), t.accent);
+        bx -= 16.0;
+    }
+    for (on, label) in [(d.yuv, "YUV"), (d.float32, "32"), (d.accelerated, "⚡")] {
+        if on {
+            let br = Rect::from_min_size(pos2(bx - 22.0, r.min.y + 3.0), vec2(20.0, 14.0));
+            ui.painter().rect_filled(br, 2.0, t.field_border);
+            ui.painter().text(br.center(), Align2::CENTER_CENTER, label, Tokens::ui(8.5), t.text_dim);
+            bx -= 24.0;
+        }
+    }
+    app.auto.add(&format!("effects.item.{}", d.id), r, d.name);
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        crate::panels::start_drag_effect(ui, d.id);
+    }
+    if resp.double_clicked() {
+        *apply = Some(d.id.to_string());
+    }
+    if effect_item_menu(app, &resp, d.id, is_tr) {
+        *set_default = Some(d.id.to_string());
+    }
+}
+
+fn finish_effect_actions(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    lumetri_apply: Option<String>,
+    preset_action: Option<(String, String)>,
+    set_default: Option<String>,
+    apply: Option<String>,
+) {
+    if let Some(name) = lumetri_apply {
+        match app.session.execute("lumetri.applyPreset", json!({"name": name})) {
+            Ok(_) => record_applied_usage(app, &name),
+            Err(e) => app.ui.status = e.to_string(),
+        }
     }
     if let Some((cmd, name)) = preset_action {
-        crate::panels::presets::run(app, ui.ctx(), &cmd, &name);
+        if cmd == "presets.apply" && !name.is_empty() {
+            record_applied_usage(app, &name);
+        }
+        crate::panels::presets::run(app, ctx, &cmd, &name);
     }
     if let Some(id) = set_default
         && let Err(e) = app.session.execute("effects.setDefaultTransition", json!({"effect": id}))
@@ -160,10 +240,17 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         app.ui.status = e.to_string();
     }
     if let Some(id) = apply {
-        let r = app.session.execute("effects.apply", json!({"effect": id}));
-        if let Err(e) = r {
-            app.ui.status = e.to_string();
+        match app.session.execute("effects.apply", json!({"effect": id})) {
+            Ok(_) => record_applied_usage(app, &id),
+            Err(e) => app.ui.status = e.to_string(),
         }
+    }
+}
+
+fn record_applied_usage(app: &mut FilmcraftApp, id: &str) {
+    if app.ui.movavi.record_effect_usage(id) {
+        let name = filmcraft_project::find_effect(id).map_or(id, |d| d.name);
+        app.ui.status = tlf!("Used `{name}` 3 times — add to Favorites (★)?", name = crate::i18n::t(name));
     }
 }
 
@@ -235,7 +322,7 @@ fn folder_key_matches(saved: &str, key: &str) -> bool {
 
 fn folder_row(app: &mut FilmcraftApp, ui: &mut egui::Ui, key: &str, depth: usize, filter: &str) -> bool {
     let t = app.tokens;
-    let open = !filter.is_empty() || app.ui.expanded_fx.iter().any(|saved| folder_key_matches(saved, key));
+    let open = !filter.is_empty() || app.ui.movavi.favorites_only || app.ui.expanded_fx.iter().any(|saved| folder_key_matches(saved, key));
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(r, 0.0, t.hover);
@@ -268,30 +355,50 @@ fn folder_row(app: &mut FilmcraftApp, ui: &mut egui::Ui, key: &str, depth: usize
     open
 }
 
-/// Right-click menu of a video or audio transition: Set as Default Transition (automation id
-/// `effects.itemMenu.setDefaultTransition`). True when chosen (#3573).
-fn transition_menu(app: &mut FilmcraftApp, resp: &egui::Response) -> bool {
-    let mut chosen = false;
+/// Right-click menu of an effect or transition: offers Favorite toggle (`★`, automation id
+/// `effects.itemMenu.toggleFavorite`) and, for transitions only, Set as Default Transition
+/// (`effects.itemMenu.setDefaultTransition`, #3573). Returns true when Set as Default Transition
+/// was chosen.
+fn effect_item_menu(app: &mut FilmcraftApp, resp: &egui::Response, effect_id: &str, is_tr: bool) -> bool {
+    let mut chosen_default = false;
+    let is_fav = app.ui.movavi.is_favorite(effect_id);
     resp.context_menu(|ui| {
-        let b = ui.button(tl!("Set as Default Transition"));
-        app.auto.add("effects.itemMenu.setDefaultTransition", b.rect, "Set as Default Transition");
-        if b.clicked() {
-            chosen = true;
+        if is_tr {
+            let b = ui.button(tl!("Set as Default Transition"));
+            app.auto.add("effects.itemMenu.setDefaultTransition", b.rect, "Set as Default Transition");
+            if b.clicked() {
+                chosen_default = true;
+                ui.close();
+            }
+        }
+        let fav_label = if is_fav { tl!("Remove from Favorites") } else { tl!("Add to Favorites") };
+        let fb = ui.button(fav_label);
+        app.auto.add("effects.itemMenu.toggleFavorite", fb.rect, "Toggle Favorite");
+        if fb.clicked() {
+            app.ui.movavi.toggle_favorite(effect_id);
             ui.close();
         }
     });
-    chosen
+    chosen_default
 }
 
 /// Right-click menu of a Color Grading preset: Apply to Selected Clips (automation id
-/// `effects.presetMenu.apply`). True when chosen.
-fn apply_menu(app: &mut FilmcraftApp, resp: &egui::Response) -> bool {
+/// `effects.presetMenu.apply`) + Favorite toggle (`effects.itemMenu.toggleFavorite`).
+fn apply_menu(app: &mut FilmcraftApp, resp: &egui::Response, preset_name: &str) -> bool {
     let mut chosen = false;
+    let is_fav = app.ui.movavi.is_favorite(preset_name);
     resp.context_menu(|ui| {
         let b = ui.button(tl!("Apply to Selected Clips"));
         app.auto.add("effects.presetMenu.apply", b.rect, "Apply to Selected Clips");
         if b.clicked() {
             chosen = true;
+            ui.close();
+        }
+        let fav_label = if is_fav { tl!("Remove from Favorites") } else { tl!("Add to Favorites") };
+        let fb = ui.button(fav_label);
+        app.auto.add("effects.itemMenu.toggleFavorite", fb.rect, "Toggle Favorite");
+        if fb.clicked() {
+            app.ui.movavi.toggle_favorite(preset_name);
             ui.close();
         }
     });
@@ -322,9 +429,11 @@ fn preset_texture(app: &mut FilmcraftApp, ctx: &egui::Context, p: &filmcraft_ren
 fn lumetri_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui, filter: &str) -> Option<String> {
     use filmcraft_render::lumetri_presets as lp;
     let t = app.tokens;
+    let fav_only = app.ui.movavi.favorites_only;
     let top = filmcraft_project::vtransition::COLOR_PRESETS_FOLDER_KEY;
-    let presets: Vec<lp::LumetriPreset> = lp::presets().into_iter().filter(|p| crate::i18n::matches_query(p.name, filter)).collect();
-    if !filter.is_empty() && presets.is_empty() {
+    let presets: Vec<lp::LumetriPreset> =
+        lp::presets().into_iter().filter(|p| crate::i18n::matches_query(p.name, filter) && (!fav_only || app.ui.movavi.is_favorite(p.name))).collect();
+    if (!filter.is_empty() || fav_only) && presets.is_empty() {
         return None;
     }
     if !folder_row(app, ui, top, 0, filter) {
@@ -337,11 +446,11 @@ fn lumetri_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui, filter: &str) -> Opti
             continue;
         }
         let key = format!("{top}/{folder}");
-        let was_open = !filter.is_empty() || app.ui.expanded_fx.iter().any(|saved| folder_key_matches(saved, &key));
+        let was_open = !filter.is_empty() || fav_only || app.ui.expanded_fx.iter().any(|saved| folder_key_matches(saved, &key));
         let open = folder_row(app, ui, &key, 1, filter);
         // the folder clicked last is the one the wide panel shows as a grid (`folder_row` toggles
         // the expanded state on a click and returns the state it drew)
-        let now = !filter.is_empty() || app.ui.expanded_fx.iter().any(|saved| folder_key_matches(saved, &key));
+        let now = !filter.is_empty() || fav_only || app.ui.expanded_fx.iter().any(|saved| folder_key_matches(saved, &key));
         if now != was_open {
             app.ui.lumetri_grid_folder = Some(folder.to_string());
         }
@@ -358,12 +467,15 @@ fn lumetri_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui, filter: &str) -> Opti
             let tr = Rect::from_min_size(pos2(r.min.x + tree_x(2) + 12.0, r.min.y + 3.0), vec2(32.0, 18.0));
             ui.painter().image(tex, tr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             ui.painter().text(pos2(tr.max.x + 8.0, r.center().y), Align2::LEFT_CENTER, crate::i18n::t(p.name), Tokens::ui(12.0), t.text);
+            if app.ui.movavi.is_favorite(p.name) {
+                ui.painter().text(pos2(r.max.x - 14.0, r.center().y), Align2::CENTER_CENTER, "★", Tokens::ui(10.5), t.accent);
+            }
             app.auto.add(&format!("effects.lumetriPreset.{}", p.name), r, p.name);
             let resp = resp.on_hover_text(crate::i18n::t(p.description));
             if resp.drag_started_by(egui::PointerButton::Primary) {
                 crate::panels::start_drag_lumetri_preset(ui, p.name);
             }
-            if apply_menu(app, &resp) {
+            if apply_menu(app, &resp, p.name) {
                 apply = Some(p.name.to_string());
             }
             if resp.double_clicked() {
@@ -403,7 +515,7 @@ fn preset_grid(app: &mut FilmcraftApp, ui: &mut egui::Ui, area: Rect) -> Option<
         if resp.drag_started_by(egui::PointerButton::Primary) {
             crate::panels::start_drag_lumetri_preset(ui, p.name);
         }
-        if apply_menu(app, &resp) {
+        if apply_menu(app, &resp, p.name) {
             apply = Some(p.name.to_string());
         }
         if resp.double_clicked() {

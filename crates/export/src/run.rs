@@ -3,7 +3,7 @@ use super::output::{AudioWriter, Out, SharedBuf, write_output};
 use super::still_encode::encode_still_with;
 use super::{
     Arc, ExportError, Exporter, FrameRate, IntoParallelIterator, ItemId, Ordering, ParallelIterator, PoisonError, Progress, Project, Report, Result,
-    SourceProvider, Step, Tick, TimeRange, Write, aac_out, audio_out, mp3_out, pcm, pipeline, stepped,
+    SourceProvider, Step, Tick, TimeRange, Write, aac_out, audio_out, g711, lc3_out, mp3_out, opus_out, pcm, pipeline, stepped,
 };
 
 /// The range to export (settings → In/Out → whole sequence).
@@ -94,12 +94,51 @@ fn export_here(project: &Arc<Project>, seq: ItemId, settings: &ExportSettings, s
     let cancelled = || progress.cancel.load(Ordering::Relaxed);
     let batch = rayon::current_num_threads().clamp(2, 16) as i64;
     let (bytes, nframes) = match settings.format {
+        #[cfg(not(target_arch = "wasm32"))]
+        Format::Vp8 | Format::Vp9 => crate::vpx_out::export(project, seq, settings, range, sources, progress)?,
+        #[cfg(target_arch = "wasm32")]
+        Format::Vp8 | Format::Vp9 => return Err(ExportError::Unsupported("VP8 and VP9 export require the desktop build".into())),
+        #[cfg(not(target_arch = "wasm32"))]
+        Format::Av2 => crate::av2_out::export(project, seq, settings, range, sources, progress)?,
+        #[cfg(target_arch = "wasm32")]
+        Format::Av2 => return Err(ExportError::Unsupported("AV2 export requires the desktop build".into())),
+        #[cfg(any(unix, windows))]
+        Format::Evc => crate::evc_out::export(project, seq, settings, range, sources, progress)?,
+        #[cfg(not(any(unix, windows)))]
+        Format::Evc => return Err(ExportError::Unsupported("EVC export requires the desktop build".into())),
+        #[cfg(any(unix, windows))]
+        Format::Lcevc => crate::lcevc_out::export(project, seq, settings, range, sources, progress)?,
+        #[cfg(not(any(unix, windows)))]
+        Format::Lcevc => return Err(ExportError::Unsupported("LCEVC export requires the desktop build".into())),
+        #[cfg(any(unix, windows))]
+        Format::JpegXsMxf => crate::jpeg_xs_out::export(project, seq, settings, range, sources, progress)?,
+        #[cfg(not(any(unix, windows)))]
+        Format::JpegXsMxf => return Err(ExportError::Unsupported("JPEG XS export requires the desktop build".into())),
         Format::Aac => aac_out::export(project, seq, settings, range, sources, progress)?,
         Format::Mp3 => mp3_out::export(project, seq, settings, range, sources, progress)?,
+        Format::Alac | Format::Ac3 | Format::Eac3 => crate::audio_packet_out::export(project, seq, settings, range, sources, progress)?,
+        #[cfg(target_os = "windows")]
+        Format::Wmv | Format::Dv => crate::native_file_out::export(project, seq, settings, range, sources, progress)?,
+        #[cfg(not(target_os = "windows"))]
+        Format::Wmv | Format::Dv => return Err(ExportError::Unsupported("WMV and DV AVI export require the Windows media codecs".into())),
         #[cfg(not(target_arch = "wasm32"))]
-        Format::DvRaw => crate::raw_dv_out::export(project, seq, settings, range, sources, progress)?,
+        Format::DvRaw => crate::native_file_out::export(project, seq, settings, range, sources, progress)?,
         #[cfg(target_arch = "wasm32")]
         Format::DvRaw => return Err(ExportError::Unsupported("raw DV25 export requires a native build".into())),
+        Format::Mpeg2 => crate::mpeg2_out::export(project, seq, settings, range, sources, progress)?,
+        Format::WavPack => crate::wavpack_out::export(project, seq, settings, range, sources, progress)?,
+        Format::Jpeg2000 => crate::jpeg2000_out::export(project, seq, settings, range, sources, progress)?,
+        Format::Opus => opus_out::export(project, seq, settings, range, sources, progress)?,
+        #[cfg(not(target_arch = "wasm32"))]
+        Format::Vorbis => crate::vorbis_out::export(project, seq, settings, range, sources, progress)?,
+        #[cfg(target_arch = "wasm32")]
+        Format::Vorbis => return Err(ExportError::Unsupported("Vorbis export requires the desktop build".into())),
+        Format::Lc3 => lc3_out::export(project, seq, settings, range, sources, progress)?,
+        #[cfg(any(unix, windows))]
+        Format::Ldac => crate::ldac_out::export(project, seq, settings, range, sources, progress)?,
+        #[cfg(not(any(unix, windows)))]
+        Format::Ldac => return Err(ExportError::Unsupported("LDAC export requires the desktop build".into())),
+        Format::Pcma | Format::Pcmu => g711::export(project, seq, settings, range, sources, progress)?,
         Format::Wav | Format::Aiff | Format::Flac => {
             let mut a = audio_out::AudioOut::new(project.clone(), seq, settings, range)?;
             let (ch, sr, fmt) = (a.channels as u16, a.sr, settings.audio.sample_format());
@@ -252,5 +291,13 @@ fn export_here(project: &Arc<Project>, seq: ItemId, settings: &ExportSettings, s
     // an image sequence writes numbered stills, never `settings.path` itself: report its first
     // still, the name `file.import` and `probe --image-sequence` take for the sequence (#4009)
     let path = if settings.format.is_image_sequence() && nframes > 0 { pcm::image_sequence_path(&settings.path, 0, nframes) } else { settings.path.clone() };
-    Ok(Report { path, frames: nframes, seconds: secs, bytes, render_fps: nframes as f64 / secs.max(1e-6), ..Default::default() })
+    let encoder = match settings.format {
+        Format::Evc => Some("XEVE"),
+        Format::Lcevc => Some("LCEVC Test Model"),
+        Format::Ldac => Some("LDAC SDK"),
+        f if f.is_vpx() || f == Format::Av2 => Some("software"),
+        _ => None,
+    }
+    .map(str::to_string);
+    Ok(Report { path, frames: nframes, seconds: secs, bytes, render_fps: nframes as f64 / secs.max(1e-6), encoder, ..Default::default() })
 }

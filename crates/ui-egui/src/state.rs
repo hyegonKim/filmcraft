@@ -678,6 +678,9 @@ pub struct UiState {
     /// Plugin Hub & Live DCTL Studio UI state. See `panels::plugins_panel`.
     #[serde(default)]
     pub plugins_ui: crate::panels::plugins_panel::PluginsUi,
+    /// Movavi Suite 27 UX state (Effect Favorites `★`, Aspect-Mismatch Smart Prompt, Quick Actions).
+    #[serde(default)]
+    pub movavi: crate::movavi_ui::MovaviUi,
 }
 
 /// An open Edit / Clip / File menu dialog: the engine command it runs on OK and the parameters
@@ -1119,6 +1122,7 @@ impl Default for UiState {
             project_panel: Default::default(),
             media_browser: Default::default(),
             plugins_ui: Default::default(),
+            movavi: Default::default(),
             fullscreen_program: false,
             cinema_was_fullscreen: false,
             cinema_prev_focus: None,

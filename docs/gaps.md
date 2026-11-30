@@ -192,12 +192,15 @@ platforms** G4, G9, G17; **performance** G16; **ecosystem** G11; **measurement**
   float, 16 lines per chunk) decodes too, bit-exact against OpenEXR (via OpenImageIO, #828). PSD stills and
   image sequences as their flattened composite (Premiere's Merge All Layers): Grayscale and RGB,
   8 or 16 bits (kept at 8), uncompressed or PackBits, with the merged transparency unblended
-  from white.
+  from white. MPEG-4 Visual (Part 2) in MP4, MOV and AVI, frame-wrapped JPEG XS YCbCr 4:2:2
+  in MXF, progressive frame-wrapped JPEG 2000 in MXF (8-bit RGB and 8–16-bit YCbCr),
+  and Windows Media/ASF and DV25 AVI through Windows Media Foundation. Raw DV25 supports PAL
+  and NTSC with 16-bit embedded PCM at 32, 44.1 or 48 kHz on Windows, macOS and Linux.
 - **Missing:** free-format MPEG audio, E-AC-3 adaptive hybrid
   transform, enhanced coupling and the extra channels of 7.1 dependent substreams (played as the
-  5.1 core), WMV / ASF, DV / DVCPRO / DV100, MPEG-4 Part 2, camera RAW (R3D
-  incl. R3D NE, ARRIRAW, Sony RAW / X-OCN, Canon RAW, BRAW, ProRes RAW; #345, #383), JPEG 2000 /
-  JPEG XS MXF, the rest of CinemaDNG (lossy / JPEG XL DNG, MXF-wrapped, opcode lists, Raw
+  5.1 core), 12-bit nonlinear DV audio, DVCPRO / DV100, camera RAW (R3D
+  incl. R3D NE, ARRIRAW, Sony RAW / X-OCN, Canon RAW, BRAW, ProRes RAW; #345, #383), interlaced and clip-wrapped JPEG 2000 MXF,
+  interlaced and clip-wrapped JPEG XS, the rest of CinemaDNG (lossy / JPEG XL DNG, MXF-wrapped, opcode lists, Raw
   settings; DNG frames and folders import since #1065); stills: PSD layers (Merged Layers, Individual Layers, layers as a sequence) and PSB / CMYK / Lab / indexed / 32-bit / ZIP-compressed documents, EXR beyond scan-line RLE / ZIP / PXR24 (PIZ, B44, DWA,
   tiled, multi-part, deep), HEIF / HEIC,
   AI / EPS, and the rarer DPX layout, run-length encoding (Targa and DPX stills and sequences import
@@ -247,11 +250,13 @@ platforms** G4, G9, G17; **performance** G16; **ecosystem** G11; **measurement**
 
 ## G13. Delivery formats
 
-- **Missing:** AV1 export (software or hardware), MPEG-2 / DVD / Blu-ray, DCP, JPEG 2000 MXF,
+- **Missing:** AV1 export (software or hardware), MPEG-2 / DVD / Blu-ray, DCP,
   AS-10 / AS-11, XDCAM HD MXF, P2, PIZ / B44 / DWA OpenEXR compression, interlaced encoding,
   smart render; B-frames, deblocking and SAO in our pure-Rust HEVC software encoder (`crates/hevcenc`, so its files
   are larger than a hardware encoder's); MP3 beyond CBR long blocks (block switching, VBR, Xing / LAME gapless tag, ID3 metadata).
-- **Have:** pure-Rust H.265 / HEVC Main & Main 10 software encoder (`crates/hevcenc`, up to 8K UHD/DCI export in MP4 / MOV / MXF, validated in [h265-validation-2026-11-14.md](h265-validation-2026-11-14.md)); PNG, TIFF, BMP, JPEG, Targa and DPX (10-bit) image sequences (#779); OpenEXR
+- **Have:** JPEG 2000 MXF OP1a with 10-bit YCbCr 4:2:2 and optional integer PCM, and PAL /
+  NTSC raw DV25 with optional 16-bit 48 kHz PCM on Windows, macOS and Linux.
+  Pure-Rust H.265 / HEVC Main & Main 10 software encoder (`crates/hevcenc`, up to 8K UHD/DCI export in MP4 / MOV / MXF, validated in [h265-validation-2026-11-14.md](h265-validation-2026-11-14.md)); PNG, TIFF, BMP, JPEG, Targa and DPX (10-bit) image sequences (#779); OpenEXR
   sequences (half float, linear; uncompressed, RLE, ZIPS or ZIP; #806, #874); AAC Audio
   (audio-only `.m4a`, or ADTS `.aac`; #814); MP3 (`.mp3`, our own Layer III encoder, CBR 32-320 kbit/s, 16-48 kHz, mono /
   joint stereo; #977); ProRes 4444 / 4444 XQ in the export UI (#342); H.264

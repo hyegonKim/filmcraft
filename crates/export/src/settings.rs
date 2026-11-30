@@ -213,7 +213,7 @@ impl ExrCompression {
 }
 
 /// Audio codec. `Auto` = AAC in MP4 and AAC Audio, PCM in QuickTime / WAV / AIFF, FLAC in FLAC,
-/// MP3 in MP3.
+/// MP3 in MP3, Opus in Ogg Opus, and LC3 in LC3 reference files.
 /// MP4 and QuickTime can also carry FLAC; MXF is always PCM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -223,6 +223,13 @@ pub enum AudioCodec {
     Aac,
     Pcm,
     Mp3,
+    Opus,
+    Vorbis,
+    Lc3,
+    Alac,
+    WavPack,
+    Ac3,
+    Eac3,
     /// Lossless compression (the FLAC format).
     Flac,
 }
@@ -515,7 +522,7 @@ pub struct Resolved {
 impl ExportSettings {
     /// The format whose video encoder runs: the MXF video codec for MXF exports, else the format.
     pub fn video_format(&self) -> Format {
-        if self.format.is_mxf() { self.mxf_video_codec.encoder_format() } else { self.format }
+        if matches!(self.format, Format::MxfOp1a | Format::MxfOpAtom) { self.mxf_video_codec.encoder_format() } else { self.format }
     }
 
     /// Whether the output can carry an alpha channel ([`ExportSettings::alpha`]): PNG, TIFF,
@@ -571,10 +578,15 @@ impl ExportSettings {
             6.. => 6,
             _ => 2,
         };
-        let (sample_rate, channels) = if self.format == Format::DvRaw {
-            (filmcraft_codecs::dv::EXPORT_AUDIO_RATE, channels.min(2))
-        } else {
-            (self.audio.sample_rate.unwrap_or(seq_sr), channels)
+        let (sample_rate, channels) = match self.format {
+            Format::Pcma | Format::Pcmu => (crate::g711::RATE, 1),
+            Format::Opus => (crate::opus_out::RATE, channels.min(2)),
+            Format::Lc3 => (crate::lc3_out::RATE, channels.min(2)),
+            Format::DvRaw => (filmcraft_codecs::dv::EXPORT_AUDIO_RATE, channels.min(2)),
+            Format::Ldac => (self.audio.sample_rate.unwrap_or(48_000), channels.min(2)),
+            Format::Alac | Format::Vorbis | Format::WavPack => (self.audio.sample_rate.unwrap_or(seq_sr), channels.min(2)),
+            Format::Ac3 | Format::Eac3 => (self.audio.sample_rate.unwrap_or(48_000), channels),
+            _ => (self.audio.sample_rate.unwrap_or(seq_sr), channels),
         };
         Resolved { width: w, height: h, rate, sample_rate, channels, target_kbps: target, max_kbps: max, keyint }
     }
@@ -590,15 +602,57 @@ impl ExportSettings {
         (rate, channels, kbps)
     }
 
+    /// The bitrate (kbit/s) requested from the Opus encoder.
+    pub fn opus_bitrate_kbps(&self) -> u32 {
+        self.audio.bitrate_kbps.clamp(6, 510)
+    }
+
+    /// Base quantizer index for VP9 Profile 0, where smaller numbers retain more detail.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn vp9_quantizer(&self) -> u8 {
+        let loss = u16::from(100 - self.quality.clamp(1, 100));
+        (1 + loss * 254 / 99) as u8
+    }
+
+    /// The aggregate LC3 bit rate rounded to a whole number of bytes per channel and frame.
+    pub fn lc3_bitrate_kbps(&self) -> u32 {
+        let channels = if self.audio.channels <= 1 { 1 } else { 2 };
+        let step = 4 * channels;
+        self.audio.bitrate_kbps.clamp(16 * channels, 320 * channels) / step * step
+    }
+
+    /// The Vorbis encoder selects a VBR mode near this bit rate.
+    pub fn vorbis_bitrate_kbps(&self) -> u32 {
+        self.audio.bitrate_kbps.clamp(24, if self.audio.channels <= 1 { 192 } else { 320 })
+    }
+
+    /// Constant bit rate in kilobits per second for the Dolby audio formats.
+    pub fn dolby_bitrate_kbps(&self) -> u32 {
+        let minimum = match self.audio.channels {
+            0 | 1 => 32,
+            6.. => 160,
+            _ => 64,
+        };
+        let requested = self.audio.bitrate_kbps.max(minimum);
+        if self.format == Format::Ac3 {
+            const RATES: [u32; 19] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640];
+            RATES.into_iter().rev().find(|&rate| rate <= requested).unwrap_or(minimum)
+        } else {
+            let rate = self.audio.sample_rate.unwrap_or(48_000);
+            requested.min((u64::from(rate) * 2048 / 96_000).min(1024) as u32)
+        }
+    }
+
     /// Whether the audio codec and container of this export store samples as `f`: PCM in WAV,
-    /// AIFF and QuickTime takes all four, MXF integers only; FLAC integers only; AAC and MP3 none.
+    /// AIFF and QuickTime takes all four, MXF integers only; FLAC integers only; AAC, MP3, Opus and LC3 none.
     pub fn supports_sample_format(&self, f: SampleFormat) -> bool {
         if self.format == Format::DvRaw {
             return f == SampleFormat::Int16;
         }
         match self.audio_codec() {
-            AudioCodec::Aac | AudioCodec::Mp3 => false,
-            AudioCodec::Flac => !f.is_float(),
+            AudioCodec::Aac | AudioCodec::Mp3 | AudioCodec::Opus | AudioCodec::Vorbis | AudioCodec::Lc3 | AudioCodec::Ac3 | AudioCodec::Eac3 => false,
+            AudioCodec::Flac | AudioCodec::Alac => !f.is_float(),
+            AudioCodec::WavPack => true,
             AudioCodec::Pcm | AudioCodec::Auto => !(f.is_float() && self.format.is_mxf()),
         }
     }
@@ -607,21 +661,64 @@ impl ExportSettings {
     pub fn audio_codec(&self) -> AudioCodec {
         match (self.format, self.audio.codec) {
             (Format::Flac, _) => AudioCodec::Flac,
-            (Format::Wav | Format::Aiff | Format::MxfOp1a | Format::MxfOpAtom | Format::DvRaw, _) => AudioCodec::Pcm,
+            (Format::Alac, _) => AudioCodec::Alac,
+            (Format::WavPack, _) => AudioCodec::WavPack,
+            (Format::Ac3, _) => AudioCodec::Ac3,
+            (Format::Eac3, _) => AudioCodec::Eac3,
+            (
+                Format::Wav
+                | Format::Pcma
+                | Format::Pcmu
+                | Format::Aiff
+                | Format::MxfOp1a
+                | Format::MxfOpAtom
+                | Format::Jpeg2000Mxf
+                | Format::JpegXsMxf
+                | Format::Dv
+                | Format::DvRaw,
+                _,
+            ) => AudioCodec::Pcm,
             (Format::Aac, _) => AudioCodec::Aac,
             (Format::Mp3, _) => AudioCodec::Mp3,
+            (Format::Opus, _) => AudioCodec::Opus,
+            (Format::Vorbis, _) => AudioCodec::Vorbis,
+            (Format::Lc3, _) => AudioCodec::Lc3,
+            // The Windows Media sink encodes its PCM input to WMA.
+            (Format::Vp8 | Format::Vp9 | Format::Jpeg2000 | Format::Wmv, _) => AudioCodec::Pcm,
             // MP4 and QuickTime both carry FLAC (`fLaC` + `dfLa`)
             (_, AudioCodec::Flac) => AudioCodec::Flac,
             (f, _) if f.is_mp4_with(self.multiplexer) => AudioCodec::Aac,
-            (_, AudioCodec::Auto | AudioCodec::Mp3) if self.format.is_mp4_video() => AudioCodec::Aac,
-            (_, AudioCodec::Auto | AudioCodec::Mp3) => AudioCodec::Pcm,
+            (
+                _,
+                AudioCodec::Auto
+                | AudioCodec::Mp3
+                | AudioCodec::Opus
+                | AudioCodec::Vorbis
+                | AudioCodec::Lc3
+                | AudioCodec::Alac
+                | AudioCodec::WavPack
+                | AudioCodec::Ac3
+                | AudioCodec::Eac3,
+            ) if self.format.is_mp4_video() => AudioCodec::Aac,
+            (
+                _,
+                AudioCodec::Auto
+                | AudioCodec::Mp3
+                | AudioCodec::Opus
+                | AudioCodec::Vorbis
+                | AudioCodec::Lc3
+                | AudioCodec::Alac
+                | AudioCodec::WavPack
+                | AudioCodec::Ac3
+                | AudioCodec::Eac3,
+            ) => AudioCodec::Pcm,
             (_, c) => c,
         }
     }
 
     /// Whether the format carries audio at all.
     pub fn has_audio(&self) -> bool {
-        self.include_audio && !self.is_image_sequence() && self.format != Format::Gif
+        self.include_audio && !self.is_image_sequence() && !matches!(self.format, Format::Av2 | Format::Evc | Format::Lcevc | Format::Mpeg2 | Format::Gif)
     }
 
     /// Whether the format carries video.
@@ -641,9 +738,25 @@ impl ExportSettings {
         let fps = r.rate.num as f64 / r.rate.den as f64;
         let px = r.width as f64 * r.height as f64;
         let video_bps = match self.video_format() {
-            Format::Aac | Format::Mp3 => 0.0,
+            Format::Aac
+            | Format::Mp3
+            | Format::Opus
+            | Format::Vorbis
+            | Format::Lc3
+            | Format::Ldac
+            | Format::Alac
+            | Format::WavPack
+            | Format::Ac3
+            | Format::Eac3 => 0.0,
+            Format::H264 | Format::Hevc | Format::Av1 | Format::Vp8 => r.target_kbps as f64 * 1000.0,
+            Format::Jpeg2000 | Format::Jpeg2000Mxf => px * fps * 12.0,
+            Format::JpegXsMxf => px * fps * f64::from(crate::jpeg_xs_out::bitrate_per_pixel(self.quality)),
+            Format::Dv => 25_000_000.0,
             Format::DvRaw => filmcraft_codecs::dv::Dv25::from_rate(r.rate).map_or(0.0, |sys| 8.0 * sys.frame_bytes() as f64 * fps),
-            Format::H264 | Format::Hevc | Format::Av1 => r.target_kbps as f64 * 1000.0,
+            Format::Wmv => f64::from(r.target_kbps) * 1000.0,
+            Format::Vp9 | Format::Av2 | Format::Vvc | Format::Evc | Format::Lcevc | Format::Mpeg2 | Format::Mpeg4Visual => {
+                px * fps * (0.04 + 0.25 * f64::from(self.quality.clamp(1, 100)) / 100.0)
+            }
             Format::ProRes => crate::prores_profile(&self.prores_profile).nominal_mbps_1080p30() * 1e6 * px / (1920.0 * 1080.0) * fps / 29.97,
             Format::DnxHr => {
                 // nominal 1080p29.97 data rates of the DNxHR profiles (Mb/s)
@@ -677,17 +790,25 @@ impl ExportSettings {
                 px * if self.keeps_alpha() { 8.0 } else { 6.0 } * 8.0 * fps * k
             }
             Format::Gif => px * 0.6 * 8.0 * fps,
-            Format::Wav | Format::Aiff | Format::Flac | Format::MxfOp1a | Format::MxfOpAtom => 0.0,
+            Format::Wav | Format::Pcma | Format::Pcmu | Format::Aiff | Format::Flac | Format::MxfOp1a | Format::MxfOpAtom => 0.0,
         };
         let audio_bps = if self.format == Format::DvRaw {
-            0.0 // PCM occupies a fixed part of each DIF frame.
+            0.0 // The raw DIF frame size already includes the audio section.
+        } else if self.format == Format::Ldac {
+            if matches!(r.sample_rate, 44_100 | 88_200) { 909_000.0 } else { 990_000.0 }
+        } else if self.format.is_g711() {
+            f64::from(crate::g711::RATE * 8)
         } else if self.has_audio() || self.format.is_audio_only() {
             let pcm = r.sample_rate as f64 * r.channels as f64 * f64::from(self.audio.sample_format().bits());
             match self.audio_codec() {
                 AudioCodec::Aac => self.audio.bitrate_kbps as f64 * 1000.0,
                 AudioCodec::Mp3 => self.mp3_stream(seq_sr).2 as f64 * 1000.0,
+                AudioCodec::Opus => f64::from(self.opus_bitrate_kbps()) * 1000.0,
+                AudioCodec::Vorbis => f64::from(self.vorbis_bitrate_kbps()) * 1000.0,
+                AudioCodec::Lc3 => f64::from(self.lc3_bitrate_kbps()) * 1000.0,
                 // typical of music and dialogue; noise compresses less, silence far more
-                AudioCodec::Flac => pcm * 0.6,
+                AudioCodec::Flac | AudioCodec::Alac | AudioCodec::WavPack => pcm * 0.6,
+                AudioCodec::Ac3 | AudioCodec::Eac3 => f64::from(self.dolby_bitrate_kbps()) * 1000.0,
                 _ => pcm,
             }
         } else {
@@ -744,12 +865,12 @@ impl ExportSettings {
                     v += &format!(", keyframe every {} frames", r.keyint);
                 }
                 Format::Av1 => {
-                    v += &format!(", AV1 Main (hardware encoder), {}", self.bitrate_mode.label());
-                    v += &match self.bitrate_mode {
-                        BitrateMode::Cbr => format!(", {}", mbps(r.target_kbps)),
-                        _ => format!(", Target {}, Max {}", mbps(r.target_kbps), mbps(r.max_kbps)),
-                    };
-                    v += &format!(", keyframe every {} frames", r.keyint);
+                    v += &format!(", AV1 Main (8-bit), Target {}, keyframe every {} frames", mbps(r.target_kbps), r.keyint);
+                }
+                Format::Vp8 => v += &format!(", VP8, Target {}, keyframe every {} frames", mbps(r.target_kbps), r.keyint),
+                Format::Vp9 => v += &format!(", VP9 Profile 0, Quality {}, keyframe every {} frames", self.quality.clamp(1, 100), r.keyint),
+                Format::Av2 | Format::Vvc | Format::Evc | Format::Lcevc => {
+                    v += &format!(", 8-bit SDR, Quality {}, keyframe every {} frames", self.quality.clamp(1, 100), r.keyint)
                 }
                 Format::ProRes => {
                     use craft_video::prores::Profile;
@@ -777,7 +898,12 @@ impl ExportSettings {
             }
             v
         };
-        let audio = if self.has_audio() || self.format.is_audio_only() {
+        let audio = if self.format == Format::Ldac {
+            let channels = if r.channels == 1 { "Mono" } else { "Stereo" };
+            format!("LDAC High Quality, {} Hz, {channels}", r.sample_rate)
+        } else if self.format.is_g711() {
+            "G.711, 64 kbps, 8000 Hz, Mono".to_string()
+        } else if self.has_audio() || self.format.is_audio_only() {
             let ch = match r.channels {
                 1 => "Mono",
                 6 => "5.1",
@@ -788,6 +914,15 @@ impl ExportSettings {
                 AudioCodec::Mp3 => {
                     let (rate, channels, kbps) = self.mp3_stream(seq_sr);
                     format!("MP3, {kbps} kbps, {rate} Hz, {}", if channels == 1 { "Mono" } else { "Stereo" })
+                }
+                AudioCodec::Opus => format!("Opus, {} kbps, {} Hz, {ch}", self.opus_bitrate_kbps(), r.sample_rate),
+                AudioCodec::Vorbis => format!("Vorbis, target {} kbps, {} Hz, {ch}", self.vorbis_bitrate_kbps(), r.sample_rate),
+                AudioCodec::Lc3 => format!("LC3, {} kbps, {} Hz, {ch}", self.lc3_bitrate_kbps(), r.sample_rate),
+                AudioCodec::Alac => format!("ALAC (lossless) {}-bit, {} Hz, {ch}", self.audio.sample_format().bits(), r.sample_rate),
+                AudioCodec::WavPack => format!("WavPack (lossless), {}, {} Hz, {ch}", self.audio.sample_format().label(), r.sample_rate),
+                AudioCodec::Ac3 | AudioCodec::Eac3 => {
+                    let codec = if self.audio_codec() == AudioCodec::Ac3 { "AC-3" } else { "E-AC-3" };
+                    format!("{codec}, {} kbps, {} Hz, {ch}", self.dolby_bitrate_kbps(), r.sample_rate)
                 }
                 AudioCodec::Flac => {
                     format!("FLAC (lossless) {}-bit, level {}, {} Hz, {ch}", self.audio.sample_format().bits(), self.audio.flac_level.min(8), r.sample_rate)
@@ -802,7 +937,15 @@ impl ExportSettings {
         };
         let container = match self.format {
             Format::H264 | Format::Hevc if self.multiplexer == Multiplexer::Mov => "QuickTime",
-            Format::H264 | Format::Hevc | Format::Av1 => "MP4",
+            Format::H264 | Format::Hevc | Format::Vvc | Format::Evc | Format::Lcevc | Format::Av1 => "MP4",
+            Format::Vp8 | Format::Vp9 | Format::Jpeg2000 => "Matroska",
+            Format::Av2 => "IVF",
+            Format::Mpeg2 => "Elementary Stream",
+            Format::Jpeg2000Mxf | Format::JpegXsMxf => "MXF OP1a",
+            Format::Wmv => "ASF",
+            Format::Dv => "AVI",
+            Format::DvRaw => "Raw DV (DIF)",
+            Format::Alac => "MPEG-4 Audio",
             Format::ProRes | Format::DnxHr | Format::Apv | Format::Mjpeg => "QuickTime",
             Format::MxfOp1a | Format::MxfOpAtom => self.mxf_video_codec.label(),
             f if f.is_image_sequence() => "Image sequence",

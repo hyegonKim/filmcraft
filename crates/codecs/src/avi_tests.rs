@@ -162,14 +162,25 @@ fn drop_frames_hold_the_previous_picture() {
     assert!(at(11) != at(9));
 }
 
-/// DivX / Xvid has no decoder yet: the file opens, the codec is named, the picture reports it, and
-/// the sound plays.
+/// MPEG-4 Part 2 B-VOPs with PCM, as written by a standalone AVI encoder.
 #[test]
-fn mpeg4_part2_is_named_and_its_audio_plays() {
-    let Some((_, src)) = avi("avi_xvid.avi", &["-c:v", "mpeg4", "-vtag", "XVID"], &["-c:a", "pcm_s16le"]) else { return };
-    assert_eq!(src.info().video.as_ref().unwrap().codec, "MPEG-4 Part 2 (DivX / Xvid)");
-    let e = src.video_frame(FrameRequest::full(filmcraft_time::Tick::ZERO)).unwrap_err().to_string();
-    assert!(e.contains("MPEG-4 Part 2"), "{e}");
+fn mpeg4_part2_picture_and_audio_play() {
+    let Some((path, src)) = avi("avi_xvid_bframes.avi", &["-c:v", "mpeg4", "-vtag", "XVID", "-bf", "2", "-g", "12"], &["-c:a", "pcm_s16le"]) else {
+        return;
+    };
+    check_info("mpeg4", &src, "MPEG-4 Part 2 (DivX / Xvid)", "PCM 16-bit");
+    let oracle = reference_yuv(&path, "yuv420p").unwrap();
+    let size = 160 * 120 * 3 / 2;
+    assert_eq!(oracle.len(), 50 * size);
+    let rate = src.info().frame_rate();
+    for index in [37, 3, 24, 49, 0, 13, 11, 30] {
+        let picture = src.video_frame(FrameRequest::full(rate.tick_of(index as i64))).unwrap_or_else(|e| panic!("frame {index}: {e}"));
+        let pixels = yuv_bytes(&picture);
+        assert_eq!(pixels.len(), size);
+        let reference = &oracle[index * size..(index + 1) * size];
+        let error: u32 = pixels.iter().zip(reference).map(|(&a, &b)| u32::from(a.abs_diff(b))).sum();
+        assert!(error < size as u32 * 2, "MPEG-4 Part 2 frame {index}: mean pixel error {}", f64::from(error) / size as f64);
+    }
     assert!(ours(&src, 4_800).iter().any(|s| s.abs() > 0.1));
 }
 

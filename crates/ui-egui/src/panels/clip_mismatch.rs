@@ -33,6 +33,7 @@ pub(crate) fn ask(app: &mut FilmcraftApp, command: &str, params: &Value) -> bool
     if filmcraft_engine::commands::clip_mismatch(&app.session, item).is_none() {
         return false;
     }
+    let _ = app.ui.movavi.check_item_aspect_mismatch(&app.session, item);
     app.clip_mismatch = Some((command.to_string(), params.clone()));
     app.dialog = Some(Dialog::ClipMismatch);
     true
@@ -56,16 +57,19 @@ fn describe(st: &SequenceSettings) -> String {
 /// The warning; returns whether it stays open.
 pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
     let Some((command, params)) = app.clip_mismatch.clone() else { return false };
+    let target_item = clip_of(app, &command, &params);
     // the sequence or the clip may have changed under it (an undo, another sequence opened)
-    let clip = clip_of(app, &command, &params).and_then(|i| filmcraft_engine::commands::clip_mismatch(&app.session, i));
+    let clip = target_item.and_then(|i| filmcraft_engine::commands::clip_mismatch(&app.session, i));
     let (Some(clip), Some(seq)) = (clip, app.session.active_sequence().map(|q| q.settings.clone())) else {
         app.clip_mismatch = None;
         return false;
     };
+    let aspect_notice = filmcraft_engine::movavi_editor::detect_aspect_mismatch(clip.width, clip.height, seq.width, seq.height);
     let t = app.tokens;
-    let mut answer = None;
+    let mut answer: Option<bool> = None;
+    let mut vertical_fix = false;
     let r = egui::Modal::new(egui::Id::unique("clip-mismatch-modal")).frame(super::file_dialogs::modal_frame(&t)).show(ctx, |ui| {
-        ui.set_width(500.0);
+        ui.set_width(if aspect_notice.is_some() { 560.0 } else { 500.0 });
         Frame::new().inner_margin(Margin { left: 28, right: 28, top: 24, bottom: 20 }).show(ui, |ui| {
             ui.label(RichText::new(tl!("Clip Mismatch Warning")).size(18.0).strong().color(t.text));
             ui.add_space(6.0);
@@ -75,12 +79,31 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
             ui.add_space(8.0);
             ui.label(RichText::new(tlf!("Clip: {settings}", settings = describe(&clip))).size(12.5).color(t.text_dim));
             ui.label(RichText::new(tlf!("Sequence: {settings}", settings = describe(&seq))).size(12.5).color(t.text_dim));
+            if let Some(notice) = &aspect_notice {
+                ui.add_space(6.0);
+                let hint = if notice.is_vertical_in_landscape {
+                    tl!("Vertical 9:16 clip in a landscape sequence: apply a blurred backdrop or switch the sequence to 9:16.")
+                } else {
+                    tl!("Aspect ratio differs from the sequence: apply a blurred backdrop fill or match sequence settings.")
+                };
+                ui.label(RichText::new(hint).size(12.0).color(t.accent));
+            }
             ui.add_space(8.0);
             ui.label(RichText::new(tl!("Change the sequence to match the clip's settings?")).size(13.5).color(t.text));
             ui.add_space(18.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if super::file_dialogs::button(app, ui, "clipMismatch.change", tl!("Change Sequence Settings"), true) {
+                let change_label = if aspect_notice.as_ref().is_some_and(|n| n.is_vertical_in_landscape) {
+                    tl!("Change Sequence to 9:16")
+                } else {
+                    tl!("Change Sequence Settings")
+                };
+                if super::file_dialogs::button(app, ui, "clipMismatch.change", change_label, true) {
                     answer = Some(true);
+                }
+                if aspect_notice.is_some()
+                    && super::file_dialogs::button(app, ui, "clipMismatch.verticalFix", tl!("Apply Blurred Backdrop (Vertical Fix)"), false)
+                {
+                    vertical_fix = true;
                 }
                 if super::file_dialogs::button(app, ui, "clipMismatch.keep", tl!("Keep Existing Settings"), false) {
                     answer = Some(false);
@@ -88,8 +111,27 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
             });
         });
     });
+    if vertical_fix {
+        app.clip_mismatch = None;
+        let mut params = params;
+        if let Some(p) = params.as_object_mut() {
+            p.insert("matchSequence".into(), json!(false));
+        }
+        match app.session.execute(&command, params) {
+            Ok(_) => {
+                if let Some(item) = target_item
+                    && let Err(e) = crate::movavi_ui::apply_vertical_backdrop_to_sequence(app, item)
+                {
+                    app.ui.status = e;
+                }
+            }
+            Err(e) => app.ui.status = e.to_string(),
+        }
+        return false;
+    }
     if let Some(change) = answer {
         app.clip_mismatch = None;
+        app.ui.movavi.aspect_mismatch_prompt = None;
         let mut params = params;
         if let Some(p) = params.as_object_mut() {
             p.insert("matchSequence".into(), json!(change));

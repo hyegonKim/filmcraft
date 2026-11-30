@@ -1,7 +1,8 @@
 //! Memory-safe, zero-JIT cross-platform C++ binary plugin loader, multi-DLL dynamic linker,
 //! dual-ISA (`x86_64` + `AArch64`) user-mode CPU emulator, and Host SDK runtime for `.8bf`,
-//! `.8bi`, `.prm`, `.aex`, `.aip`, `.ofx`, `.clap`, `.vst3`, `.amio`, `.apln`, `.api`, `.arx`,
-//! and `.xll` compiled C++ plugins across **iOS, Android, macOS, Linux, Windows, and WebAssembly**.
+//! `.8bi`, `.prm`, `.aex`, `.aip`, `.ofx`, `Frei0r`, `VapourSynth`, `.clap`, `.vst3`, `LADSPA`,
+//! `.amio`, `.apln`, `.api`, `.arx`, `.xll`, and `Movavi` C++ modules across **iOS, Android,
+//! macOS, Linux, Windows, and WebAssembly**.
 
 #![allow(clippy::cognitive_complexity, dead_code)]
 
@@ -14,7 +15,9 @@ pub mod host_ae_prm;
 pub mod host_aip;
 pub mod host_audio;
 pub mod host_doc_cad;
+pub mod host_frei0r;
 pub mod host_ofx;
+pub mod host_video_ext;
 pub mod linker;
 pub mod macho;
 pub mod mem;
@@ -32,7 +35,9 @@ pub use host_ae_prm::{AeParamKind, AeParamSpec, AePrmHost, RgbaFrame};
 pub use host_aip::{AipBezierSegment, AipHost, AipRegistrationProbe, AipSubpath};
 pub use host_audio::{AudioDllHost, AudioDllSummary};
 pub use host_doc_cad::{DocCadDllHost, DocCadDllSummary};
+pub use host_frei0r::{Frei0rHost, Frei0rParamSpec, Frei0rPluginSummary};
 pub use host_ofx::{OfxHostRuntime, OfxParamSpec, OfxPluginSummary};
+pub use host_video_ext::{SynthFilterSpec, VideoExtDllHost, VideoExtDllSummary};
 pub use linker::{CompanionLibrary, discover_companions_from_path, link_and_init_all};
 pub use pipl::PiplMetadata;
 
@@ -126,13 +131,17 @@ pub enum PluginFormat {
     AfterEffectsAex,
     IllustratorAip,
     OpenFx,
+    Frei0r,
+    VapourSynth,
     ClapAudio,
     Vst3Audio,
+    LadspaAudio,
     AuditionAmio,
     InDesignApln,
     AcrobatApi,
     AutoCadArx,
     ExcelXll,
+    MovaviModule,
 }
 
 impl PluginFormat {
@@ -150,10 +159,16 @@ impl PluginFormat {
             Some(Self::IllustratorAip)
         } else if lower.ends_with(".ofx") {
             Some(Self::OpenFx)
+        } else if lower.ends_with(".frei0r") || lower.contains("frei0r") {
+            Some(Self::Frei0r)
+        } else if lower.ends_with(".vpydll") || lower.contains("vapoursynth") {
+            Some(Self::VapourSynth)
         } else if lower.ends_with(".clap") {
             Some(Self::ClapAudio)
         } else if lower.ends_with(".vst3") {
             Some(Self::Vst3Audio)
+        } else if lower.ends_with(".ladspa") || lower.contains("ladspa") {
+            Some(Self::LadspaAudio)
         } else if lower.ends_with(".amio") {
             Some(Self::AuditionAmio)
         } else if lower.ends_with(".apln") || lower.ends_with(".rpln") || lower.ends_with(".pln") {
@@ -177,13 +192,17 @@ impl PluginFormat {
             Self::AfterEffectsAex => "aex",
             Self::IllustratorAip => "aip",
             Self::OpenFx => "ofx",
+            Self::Frei0r => "frei0r",
+            Self::VapourSynth => "dll",
             Self::ClapAudio => "clap",
             Self::Vst3Audio => "vst3",
+            Self::LadspaAudio => "ladspa",
             Self::AuditionAmio => "amio",
             Self::InDesignApln => "apln",
             Self::AcrobatApi => "api",
             Self::AutoCadArx => "arx",
             Self::ExcelXll => "xll",
+            Self::MovaviModule => "dll",
         }
     }
 }
@@ -231,7 +250,7 @@ pub fn inspect_plugin_binary(bytes: &[u8], file_hint: Option<&str>) -> Result<Pl
     let (info, rsrc_blobs) = load_any_image(bytes, &mut mem)?;
     let pipl = pipl::parse_pipl_from_blobs(&rsrc_blobs, bytes);
     let hint_fmt = file_hint.and_then(PluginFormat::from_extension);
-    let plugin_format = pipl.format_hint.or(hint_fmt).unwrap_or_else(|| infer_format_from_exports(&info.exports));
+    let plugin_format = pipl.format_hint.or(hint_fmt).unwrap_or_else(|| infer_format_from_exports_and_image(&info, bytes));
     let (ep_name, ep_addr) = resolve_plugin_entrypoint(&info, &pipl, plugin_format)?;
     Ok(PluginDescriptor {
         plugin_format,
@@ -254,18 +273,30 @@ pub(crate) fn load_any_image<'a>(bytes: &'a [u8], mem: &mut mem::PagedMemory) ->
         elf::load_elf64(bytes, mem)
     } else {
         Err(PluginHostError::InvalidBinary(
-            "expected 64-bit PE32+ (.8bf/.8bi/.prm/.aex/.aip/.ofx/.vst3/.clap/.amio/.apln/.api/.arx/.xll), Mach-O/Universal, or ELF64 (.so) binary".into(),
+            "expected 64-bit PE32+ (.8bf/.8bi/.prm/.aex/.aip/.ofx/.frei0r/.vst3/.clap/.ladspa/.amio/.apln/.api/.arx/.xll/.dll), Mach-O/Universal, or ELF64 (.so) binary"
+                .into(),
         ))
     }
 }
 
-fn infer_format_from_exports(exports: &BTreeMap<String, u64>) -> PluginFormat {
+fn infer_format_from_exports_and_image(info: &LoadedImageInfo, bytes: &[u8]) -> PluginFormat {
+    let exports = &info.exports;
     if exports.contains_key("OfxGetPlugin") || exports.contains_key("_OfxGetPlugin") {
         PluginFormat::OpenFx
+    } else if exports.contains_key("f0r_get_plugin_info") || exports.contains_key("_f0r_get_plugin_info") {
+        PluginFormat::Frei0r
+    } else if exports.contains_key("VapourSynthPluginInit2")
+        || exports.contains_key("_VapourSynthPluginInit2")
+        || exports.contains_key("AvisynthPluginInit3")
+        || exports.contains_key("_AvisynthPluginInit3")
+    {
+        PluginFormat::VapourSynth
     } else if exports.contains_key("clap_entry") || exports.contains_key("_clap_entry") {
         PluginFormat::ClapAudio
     } else if exports.contains_key("GetPluginFactory") || exports.contains_key("_GetPluginFactory") {
         PluginFormat::Vst3Audio
+    } else if exports.contains_key("ladspa_descriptor") || exports.contains_key("_ladspa_descriptor") {
+        PluginFormat::LadspaAudio
     } else if exports.contains_key("acrxEntryPoint") || exports.contains_key("_acrxEntryPoint") {
         PluginFormat::AutoCadArx
     } else if exports.contains_key("xlAutoOpen") || exports.contains_key("_xlAutoOpen") {
@@ -280,6 +311,8 @@ fn infer_format_from_exports(exports: &BTreeMap<String, u64>) -> PluginFormat {
         PluginFormat::AfterEffectsAex
     } else if exports.contains_key("xFilter") || exports.contains_key("xGPUFilterEntry") {
         PluginFormat::PremierePrm
+    } else if host_video_ext::is_movavi_module(info, bytes) {
+        PluginFormat::MovaviModule
     } else {
         PluginFormat::Photoshop8bf
     }
@@ -322,13 +355,17 @@ pub(crate) fn resolve_plugin_entrypoint(info: &LoadedImageInfo, pipl: &PiplMetad
         PluginFormat::AfterEffectsAex => &["EntryPointFunc", "EffectMain", "EffectMainExtra", "MainEntry", "PluginMain"],
         PluginFormat::IllustratorAip => &["PluginMain", "_PluginMain", "Main"],
         PluginFormat::OpenFx => &["OfxGetPlugin", "OfxGetNumberOfPlugins"],
+        PluginFormat::Frei0r => &["f0r_get_plugin_info", "f0r_init", "f0r_construct"],
+        PluginFormat::VapourSynth => &["VapourSynthPluginInit2", "AvisynthPluginInit3"],
         PluginFormat::ClapAudio => &["clap_entry"],
         PluginFormat::Vst3Audio => &["GetPluginFactory"],
+        PluginFormat::LadspaAudio => &["ladspa_descriptor"],
         PluginFormat::AuditionAmio => &["AmioEntryPoint", "GetAmioInterface", "PluginMain"],
         PluginFormat::InDesignApln => &["GetPlugIn", "CraftFilterText", "PlugInMain"],
         PluginFormat::AcrobatApi => &["PlugInMain", "CraftFilterText"],
         PluginFormat::AutoCadArx => &["acrxEntryPoint"],
         PluginFormat::ExcelXll => &["xlAutoOpen"],
+        PluginFormat::MovaviModule => &["qt_plugin_instance", "qt_plugin_query_metadata", "CreatePlugin"],
     };
     candidates.extend_from_slice(defaults);
     for cand in candidates {
@@ -342,6 +379,12 @@ pub(crate) fn resolve_plugin_entrypoint(info: &LoadedImageInfo, pipl: &PiplMetad
     }
     if let Some((first_name, &first_addr)) = info.exports.iter().find(|(k, _)| !k.starts_with("PluginDataEntry") && !k.starts_with("NvOptimus")) {
         return Ok((first_name.clone(), first_addr));
+    }
+    if format == PluginFormat::MovaviModule {
+        if let Some(ep) = info.dll_entry {
+            return Ok(("DllMain".to_string(), ep));
+        }
+        return Ok(("ModuleBase".to_string(), info.image_base));
     }
     Err(PluginHostError::MissingEntrypoint(format!("no entrypoint found for {format:?}")))
 }

@@ -1,5 +1,6 @@
-//! Cross-platform C/C++ Audio Plug-in DLL Host for **CLAP (`.clap`)**, **VST3 (`.vst3`)**, and
-//! **Adobe Audition (`.amio`)** binaries across Windows, macOS, Linux, iOS, Android, and WASM.
+//! Cross-platform C/C++ Audio Plug-in DLL Host for **CLAP (`.clap`)**, **VST3 (`.vst3`)**,
+//! **LADSPA (`ladspa_descriptor`)**, and **Adobe Audition (`.amio`)** binaries across Windows,
+//! macOS, Linux, iOS, Android, and WASM.
 
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +68,7 @@ impl AudioDllHost {
         let summary = match fmt {
             PluginFormat::ClapAudio => probe_clap(&bytes, &info, &companions, limits)?,
             PluginFormat::Vst3Audio => probe_vst3(&bytes, &info, &companions, limits)?,
+            PluginFormat::LadspaAudio => probe_ladspa(&bytes, &info, &companions, limits)?,
             PluginFormat::AuditionAmio => probe_amio(&info, file_hint)?,
             other => return Err(PluginHostError::Abi(format!("unsupported audio plugin format {other:?}"))),
         };
@@ -81,8 +83,8 @@ impl AudioDllHost {
         &self.companions
     }
 
-    /// Processes planar `f32` audio channels (`[channel][frame]`) through the `.clap` or `.vst3` C++
-    /// DSP processor inside the sandboxed VM!
+    /// Processes planar `f32` audio channels (`[channel][frame]`) through the `.clap`, `.vst3`,
+    /// `LADSPA`, or `.amio` C/C++ DSP processor inside the sandboxed VM!
     pub fn process_f32(&self, inputs: &[Vec<f32>], sample_rate: f64) -> Result<Vec<Vec<f32>>> {
         if inputs.is_empty() || inputs[0].is_empty() {
             return Ok(inputs.to_vec());
@@ -90,6 +92,7 @@ impl AudioDllHost {
         match self.summary.plugin_format {
             PluginFormat::ClapAudio => self.process_clap_f32(inputs, sample_rate),
             PluginFormat::Vst3Audio => self.process_vst3_f32(inputs, sample_rate),
+            PluginFormat::LadspaAudio => self.process_ladspa_f32(inputs, sample_rate),
             PluginFormat::AuditionAmio => self.process_amio_f32(inputs),
             other => Err(PluginHostError::Abi(format!("{other:?} does not process realtime audio blocks"))),
         }
@@ -300,6 +303,118 @@ impl AudioDllHost {
         let _ = vm.call_guest(ep_addr, &[1, buf_struct, frames as u64, channels as u64], &mut noop)?;
         read_planar_audio_buf(&vm.mem, &out_ch_ptrs, frames)
     }
+
+    fn process_ladspa_f32(&self, inputs: &[Vec<f32>], sample_rate: f64) -> Result<Vec<Vec<f32>>> {
+        let frames = inputs[0].len();
+        let channels = inputs.len().clamp(1, 8);
+        let mut mem = PagedMemory::new(self.limits.max_memory_bytes);
+        let (info, _) = load_any_image(&self.binary, &mut mem)?;
+        let desc_fn = resolve_sym(&info, "ladspa_descriptor")?;
+        let mut vm = GuestVm::new(info.arch, info.os, mem, self.limits);
+        link_and_init_all(&mut vm, &info, &self.companions, true)?;
+
+        let mut cb = AudioHostCallbacks;
+        let desc_ptr = vm.call_guest(desc_fn, &[0], &mut cb)?;
+        if desc_ptr < 0x1000 {
+            return Err(PluginHostError::Abi("ladspa_descriptor(0) returned NULL".into()));
+        }
+
+        let port_count = (vm.mem.read_u32(desc_ptr + 0x30)? as usize).min(128);
+        let port_descs_ptr = vm.mem.read_u64(desc_ptr + 0x38)?;
+        let hints_ptr = vm.mem.read_u64(desc_ptr + 0x48)?;
+        let instantiate_fn = vm.mem.read_u64(desc_ptr + 0x58)?;
+        let connect_port_fn = vm.mem.read_u64(desc_ptr + 0x60)?;
+        let activate_fn = vm.mem.read_u64(desc_ptr + 0x68)?;
+        let run_fn = vm.mem.read_u64(desc_ptr + 0x70)?;
+        let deactivate_fn = vm.mem.read_u64(desc_ptr + 0x88)?;
+        let cleanup_fn = vm.mem.read_u64(desc_ptr + 0x90)?;
+
+        if instantiate_fn == 0 || connect_port_fn == 0 || run_fn == 0 {
+            return Err(PluginHostError::Abi("LADSPA_Descriptor missing instantiate/connect_port/run".into()));
+        }
+
+        let sr_int = sample_rate.round().clamp(8_000.0, 384_000.0) as u64;
+        let mut audio_in_ports = Vec::new();
+        let mut audio_out_ports = Vec::new();
+        let mut control_ports: Vec<(usize, u64)> = Vec::new();
+
+        for p in 0..port_count {
+            let pdesc = if port_descs_ptr >= 0x1000 { vm.mem.read_i32(port_descs_ptr + (p as u64) * 4)? } else { 0 };
+            let is_input = (pdesc & 0x1) != 0;
+            let is_output = (pdesc & 0x2) != 0;
+            let is_control = (pdesc & 0x4) != 0;
+            let is_audio = (pdesc & 0x8) != 0;
+            if is_audio && is_input {
+                audio_in_ports.push(p);
+            } else if is_audio && is_output {
+                audio_out_ports.push(p);
+            } else if is_control {
+                let slot = vm.mem.heap_alloc(16, true)?;
+                let def_val = read_ladspa_port_default(&vm.mem, hints_ptr, p, sample_rate as f32);
+                vm.mem.write_u32(slot, def_val.to_bits())?;
+                control_ports.push((p, slot));
+            }
+        }
+
+        let (_, in_ptrs_arr, _) = alloc_vst3_bus(&mut vm, inputs, channels, frames)?;
+        let (_, _, out_ch_ptrs) = alloc_vst3_bus(&mut vm, inputs, channels, frames)?;
+        let mut in_ch_ptrs = Vec::with_capacity(channels);
+        for ch in 0..channels {
+            in_ch_ptrs.push(vm.mem.read_u64(in_ptrs_arr + (ch as u64) * 8)?);
+        }
+
+        if audio_in_ports.len() == 1 && audio_out_ports.len() == 1 && channels > 1 {
+            for ch in 0..channels {
+                run_single_ladspa_pass(
+                    &mut vm,
+                    desc_ptr,
+                    sr_int,
+                    frames,
+                    instantiate_fn,
+                    connect_port_fn,
+                    activate_fn,
+                    run_fn,
+                    deactivate_fn,
+                    cleanup_fn,
+                    &[(audio_in_ports[0], in_ch_ptrs[ch]), (audio_out_ports[0], out_ch_ptrs[ch])],
+                    &control_ports,
+                    self.limits.instruction_budget,
+                    &mut cb,
+                )?;
+            }
+        } else {
+            let mut audio_bindings = Vec::new();
+            for (idx, &port) in audio_in_ports.iter().enumerate() {
+                audio_bindings.push((port, in_ch_ptrs[idx.min(channels - 1)]));
+            }
+            for (idx, &port) in audio_out_ports.iter().enumerate() {
+                if idx < out_ch_ptrs.len() {
+                    audio_bindings.push((port, out_ch_ptrs[idx]));
+                } else {
+                    let scratch = vm.mem.heap_alloc((frames * 4).max(16), true)?;
+                    audio_bindings.push((port, scratch));
+                }
+            }
+            run_single_ladspa_pass(
+                &mut vm,
+                desc_ptr,
+                sr_int,
+                frames,
+                instantiate_fn,
+                connect_port_fn,
+                activate_fn,
+                run_fn,
+                deactivate_fn,
+                cleanup_fn,
+                &audio_bindings,
+                &control_ports,
+                self.limits.instruction_budget,
+                &mut cb,
+            )?;
+        }
+
+        read_planar_audio_buf(&vm.mem, &out_ch_ptrs, frames)
+    }
 }
 
 fn detect_audio_format(info: &super::LoadedImageInfo, file_hint: Option<&str>) -> Result<PluginFormat> {
@@ -311,6 +426,9 @@ fn detect_audio_format(info: &super::LoadedImageInfo, file_hint: Option<&str>) -
         if lower.ends_with(".vst3") {
             return Ok(PluginFormat::Vst3Audio);
         }
+        if lower.ends_with(".ladspa") || lower.contains("ladspa") {
+            return Ok(PluginFormat::LadspaAudio);
+        }
         if lower.ends_with(".amio") {
             return Ok(PluginFormat::AuditionAmio);
         }
@@ -319,10 +437,14 @@ fn detect_audio_format(info: &super::LoadedImageInfo, file_hint: Option<&str>) -
         Ok(PluginFormat::ClapAudio)
     } else if info.exports.contains_key("GetPluginFactory") || info.exports.contains_key("_GetPluginFactory") {
         Ok(PluginFormat::Vst3Audio)
+    } else if info.exports.contains_key("ladspa_descriptor") || info.exports.contains_key("_ladspa_descriptor") {
+        Ok(PluginFormat::LadspaAudio)
     } else if info.exports.keys().any(|k| k.to_ascii_lowercase().contains("amio")) {
         Ok(PluginFormat::AuditionAmio)
     } else {
-        Err(PluginHostError::MissingEntrypoint("expected clap_entry (.clap), GetPluginFactory (.vst3), or AmioEntryPoint (.amio)".into()))
+        Err(PluginHostError::MissingEntrypoint(
+            "expected clap_entry (.clap), GetPluginFactory (.vst3), ladspa_descriptor (LADSPA), or AmioEntryPoint (.amio)".into(),
+        ))
     }
 }
 
@@ -600,4 +722,134 @@ fn read_planar_audio_buf(mem: &PagedMemory, ch_ptrs: &[u64], frames: usize) -> R
         out.push(samples);
     }
     Ok(out)
+}
+
+fn probe_ladspa(bytes: &[u8], info: &super::LoadedImageInfo, companions: &[CompanionLibrary], limits: Limits) -> Result<AudioDllSummary> {
+    let desc_fn = resolve_sym(info, "ladspa_descriptor")?;
+    let mut id_str = format!("ladspa:{desc_fn:#x}");
+    let mut name_str = "LADSPA Audio Plug-in".to_string();
+    let mut vendor_str = String::new();
+
+    let probe_limits = Limits { instruction_budget: limits.instruction_budget.min(3_000_000), ..limits };
+    let mut pmem = PagedMemory::new(probe_limits.max_memory_bytes);
+    if let Ok((pinfo, _)) = load_any_image(bytes, &mut pmem) {
+        let mut vm = GuestVm::new(pinfo.arch, pinfo.os, pmem, probe_limits);
+        if link_and_init_all(&mut vm, &pinfo, companions, true).is_ok() {
+            let mut cb = AudioHostCallbacks;
+            if let Ok(desc) = vm.call_guest(desc_fn, &[0], &mut cb)
+                && desc >= 0x1000
+            {
+                let uid = vm.mem.read_u32(desc).unwrap_or(0);
+                let label = vm.mem.read_u64(desc + 0x08).ok().filter(|&p| p >= 0x1000).and_then(|p| vm.mem.read_cstring(p, 128).ok()).unwrap_or_default();
+                if !label.is_empty() {
+                    id_str = format!("ladspa:{uid}:{label}");
+                } else if uid != 0 {
+                    id_str = format!("ladspa:{uid}");
+                }
+                if let Ok(p) = vm.mem.read_u64(desc + 0x18)
+                    && p >= 0x1000
+                    && let Ok(s) = vm.mem.read_cstring(p, 256)
+                    && !s.is_empty()
+                {
+                    name_str = s;
+                }
+                if let Ok(p) = vm.mem.read_u64(desc + 0x20)
+                    && p >= 0x1000
+                    && let Ok(s) = vm.mem.read_cstring(p, 256)
+                {
+                    vendor_str = s;
+                }
+            }
+        }
+    }
+
+    Ok(AudioDllSummary {
+        plugin_format: PluginFormat::LadspaAudio,
+        binary_format: info.format,
+        arch: info.arch,
+        guest_os: info.os,
+        plugin_id: id_str,
+        name: name_str,
+        vendor: vendor_str,
+        version: "1.1".into(),
+        entrypoint_symbol: "ladspa_descriptor".into(),
+    })
+}
+
+fn read_ladspa_port_default(mem: &PagedMemory, hints_ptr: u64, port_idx: usize, sample_rate: f32) -> f32 {
+    if hints_ptr < 0x1000 {
+        return 1.0;
+    }
+    let base = hints_ptr + (port_idx as u64) * 12;
+    let Ok(hdesc) = mem.read_i32(base) else {
+        return 1.0;
+    };
+    let mut lower = mem.read_u32(base + 4).map(f32::from_bits).unwrap_or(0.0);
+    let mut upper = mem.read_u32(base + 8).map(f32::from_bits).unwrap_or(1.0);
+    if (hdesc & 0x08) != 0 {
+        lower *= sample_rate;
+        upper *= sample_rate;
+    }
+    match hdesc & 0x3C0 {
+        0x040 => lower,
+        0x080 => lower * 0.75 + upper * 0.25,
+        0x0C0 => (lower + upper) * 0.5,
+        0x100 => lower * 0.25 + upper * 0.75,
+        0x140 => upper,
+        0x180 => 0.0,
+        0x1C0 => 1.0,
+        0x200 => 100.0,
+        0x240 => 440.0,
+        _ => {
+            let mut v = 1.0_f32;
+            if (hdesc & 0x01) != 0 {
+                v = v.max(lower);
+            }
+            if (hdesc & 0x02) != 0 {
+                v = v.min(upper);
+            }
+            v
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_ladspa_pass(
+    vm: &mut GuestVm,
+    desc_ptr: u64,
+    sr_int: u64,
+    frames: usize,
+    instantiate_fn: u64,
+    connect_port_fn: u64,
+    activate_fn: u64,
+    run_fn: u64,
+    deactivate_fn: u64,
+    cleanup_fn: u64,
+    audio_bindings: &[(usize, u64)],
+    control_ports: &[(usize, u64)],
+    budget: u64,
+    cb: &mut AudioHostCallbacks,
+) -> Result<()> {
+    let inst = vm.call_guest(instantiate_fn, &[desc_ptr, sr_int], cb)?;
+    if inst == 0 {
+        return Err(PluginHostError::Abi("LADSPA instantiate() returned NULL".into()));
+    }
+    for &(port, ptr) in audio_bindings {
+        let _ = vm.call_guest(connect_port_fn, &[inst, port as u64, ptr], cb)?;
+    }
+    for &(port, ptr) in control_ports {
+        let _ = vm.call_guest(connect_port_fn, &[inst, port as u64, ptr], cb)?;
+    }
+    if activate_fn != 0 {
+        let _ = vm.call_guest(activate_fn, &[inst], cb)?;
+    }
+    vm.reset_fuel(budget);
+    let _ = vm.call_guest(run_fn, &[inst, frames as u64], cb)?;
+    if deactivate_fn != 0 {
+        let _ = vm.call_guest(deactivate_fn, &[inst], cb);
+    }
+    if cleanup_fn != 0 {
+        let _ = vm.call_guest(cleanup_fn, &[inst], cb);
+    }
+    Ok(())
 }

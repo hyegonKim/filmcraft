@@ -35,10 +35,10 @@ impl PresetNode {
     }
 }
 
-fn preset_tree(presets: &[EffectPreset], filter: &str) -> PresetNode {
+fn preset_tree(presets: &[EffectPreset], filter: &str, movavi: &crate::movavi_ui::MovaviUi) -> PresetNode {
     let mut root = PresetNode::default();
     for (i, p) in presets.iter().enumerate() {
-        if !crate::i18n::matches_query(&p.name, filter) {
+        if !crate::i18n::matches_query(&p.name, filter) || (movavi.favorites_only && !movavi.is_favorite(&p.name)) {
             continue;
         }
         let parts: Vec<&str> = p.name.split(" ▸ ").map(str::trim).filter(|s| !s.is_empty()).collect();
@@ -71,7 +71,7 @@ fn preset_folder_row(
     action: &mut Option<(String, String)>,
 ) -> bool {
     let t = app.tokens;
-    let open = !filter.is_empty() || app.ui.expanded_fx.iter().any(|k| k == key);
+    let open = !filter.is_empty() || app.ui.movavi.favorites_only || app.ui.expanded_fx.iter().any(|k| k == key);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(r, 0.0, t.hover);
@@ -124,6 +124,9 @@ fn preset_row(app: &mut FilmcraftApp, ui: &mut egui::Ui, p: &EffectPreset, depth
     let leaf = p.name.rsplit_once(" ▸ ").map_or(p.name.as_str(), |(_, l)| l);
     icons::paint(ui.painter(), Rect::from_center_size(pos2(x, r.center().y), vec2(13.0, 13.0)), Icon::Sparkle, if p.builtin { t.text_dim } else { t.accent });
     ui.painter().text(pos2(x + 12.0, r.center().y), Align2::LEFT_CENTER, crate::i18n::t(leaf), Tokens::ui(12.0), t.text);
+    if app.ui.movavi.is_favorite(&p.name) {
+        ui.painter().text(pos2(r.max.x - 14.0, r.center().y), Align2::CENTER_CENTER, "★", Tokens::ui(10.5), t.accent);
+    }
     app.auto.add(&format!("effects.preset.{}", p.name), r, &p.name);
     let tip = crate::i18n::t(if p.description.is_empty() { &p.name } else { &p.description }).to_string();
     let resp = resp.on_hover_text(tip);
@@ -134,9 +137,15 @@ fn preset_row(app: &mut FilmcraftApp, ui: &mut egui::Ui, p: &EffectPreset, depth
         *action = Some(("presets.apply".to_string(), p.name.clone()));
     }
     let source = app.session.presets.source_of(&p.name).map(str::to_string);
+    let is_fav = app.ui.movavi.is_favorite(&p.name);
     resp.context_menu(|ui| {
         if ui.button(tl!("Apply to Selected Clips")).clicked() {
             *action = Some(("presets.apply".to_string(), p.name.clone()));
+            ui.close();
+        }
+        let fav_label = if is_fav { tl!("Remove from Favorites") } else { tl!("Add to Favorites") };
+        if ui.button(fav_label).clicked() {
+            app.ui.movavi.toggle_favorite(&p.name);
             ui.close();
         }
         if let Some(path) = &source {
@@ -204,7 +213,7 @@ pub fn folder_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui, filter: &str) -> O
         }
     }
     let presets = app.session.presets.all();
-    let tree = preset_tree(&presets, filter);
+    let tree = preset_tree(&presets, filter, &app.ui.movavi);
     render_presets(app, ui, &tree, &presets, ("", 0), filter, &mut action);
     action
 }

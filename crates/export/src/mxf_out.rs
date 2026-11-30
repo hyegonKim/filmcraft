@@ -51,6 +51,7 @@ fn picture(settings: &ExportSettings, w: u32, h: u32) -> PictureDesc {
                 },
             }
         }
+        Format::Jpeg2000Mxf | Format::JpegXsMxf => PictureCoding::ProRes { profile: 3 },
         Format::H264 => PictureCoding::Avc {
             profile_idc: match settings.h264_profile {
                 H264Profile::Baseline => 66,
@@ -63,6 +64,10 @@ fn picture(settings: &ExportSettings, w: u32, h: u32) -> PictureDesc {
         _ => PictureCoding::Vc3 { cid: crate::dnx_profile(&settings.dnx_profile).cid() },
     };
     let mut d = PictureDesc::new(coding, w, h);
+    if matches!(settings.format, Format::Jpeg2000Mxf | Format::JpegXsMxf) {
+        d.depth = 10;
+        d.subsampling = (2, 1);
+    }
     if matches!(coding, PictureCoding::Avc { .. }) {
         d.depth = u32::from(settings.h264_profile.bit_depth());
     }
@@ -210,7 +215,16 @@ impl MxfMux {
 
     /// Finish every file; returns (total bytes, extra files written besides `settings.path`).
     pub fn finish(self, settings: &ExportSettings) -> Result<(u64, Vec<String>)> {
-        let mut total = self.video.finish().map_err(io)?.finish_path(settings, &settings.path)?;
+        let mut out = self.video.finish().map_err(io)?;
+        let labels = match settings.format {
+            Format::Jpeg2000Mxf => Some(&crate::mxf_labels::JPEG_2000),
+            Format::JpegXsMxf => Some(&crate::mxf_labels::JPEG_XS),
+            _ => None,
+        };
+        if let Some(labels) = labels {
+            crate::mxf_labels::apply(&mut out, labels).map_err(io)?;
+        }
+        let mut total = out.finish_path(settings, &settings.path)?;
         let mut extra = Vec::new();
         for (path, w) in self.audio {
             total += w.finish().map_err(io)?.finish_path(settings, &path)?;

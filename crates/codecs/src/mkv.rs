@@ -278,6 +278,15 @@ fn sample_entry(c: &Codec, private: &[u8], v: Option<&filmcraft_matroska::VideoI
         Codec::Hevc { hvcc } => SampleEntry::hevc(HevcConfig::parse(hvcc).ok()?, w, h),
         Codec::ProRes { fourcc } => SampleEntry::prores(FourCc(fourcc.unwrap_or(*b"apcn")), w, h),
         Codec::Mjpeg => SampleEntry::jpeg(w, h),
+        Codec::Other(id) if id == crate::jpeg2000::MATROSKA_CODEC_ID => {
+            let fourcc = FourCc(*b"mjp2");
+            SampleEntry::video(fourcc, CodecConfig::Unknown { fourcc, raw: Vec::new() }, w, h)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Codec::Other(id) if id == crate::vvc::MATROSKA_CODEC_ID => {
+            let fourcc = FourCc(*b"vvc1");
+            SampleEntry::video(fourcc, CodecConfig::Unknown { fourcc, raw: private.to_vec() }, w, h)
+        }
         // MPEG-1/2 video: the factory finds `mp2v` (CodecPrivate holds the sequence header)
         Codec::Other(id) if id == "V_MPEG2" || id == "V_MPEG1" => {
             SampleEntry::video(FourCc(*b"mp2v"), CodecConfig::Unknown { fourcc: FourCc(*b"mp2v"), raw: private.to_vec() }, w, h)
@@ -333,6 +342,7 @@ fn codec_label(c: &Codec) -> String {
         },
         Codec::ProRes { .. } => "Apple ProRes".into(),
         Codec::Mjpeg => "Motion JPEG".into(),
+        Codec::Other(id) if id == crate::jpeg2000::MATROSKA_CODEC_ID => "JPEG 2000".into(),
         Codec::Aac { .. } => "AAC".into(),
         Codec::Opus { .. } => "Opus".into(),
         Codec::Vorbis { .. } => "Vorbis".into(),
@@ -340,6 +350,7 @@ fn codec_label(c: &Codec) -> String {
         Codec::Pcm { bits, float, .. } => format!("PCM {bits}-bit{}", if *float { " float" } else { "" }),
         Codec::Mp3 => "MP3".into(),
         Codec::Mp2 | Codec::Mp1 => "MPEG Audio".into(),
+        Codec::Other(id) if id == "V_MPEGI/ISO/VVC" => "H.266 (VVC)".into(),
         Codec::Other(id) if id == "V_MPEG2" => "MPEG-2 Video".into(),
         Codec::Other(id) if id == "V_MPEG1" => "MPEG-1 Video".into(),
         Codec::Other(id) if id.starts_with("A_DTS") => "DTS".into(),

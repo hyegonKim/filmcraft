@@ -82,8 +82,9 @@ SUBCOMMANDS
          [--scale f] [--quality 0-100] [--no-audio] [--queue] [--allow-offline]
                                 export the active sequence and wait for it to finish: with an
                                 export preset (`export --list-presets`; built-in or the user's), or
-                                a format (h264|hevc|prores|dnxhr|apv|mjpeg|dv-raw|mxf-op1a|mxf-opatom|png|tiff|bmp|gif|wav|aiff|aac|mp3, guessed
-                                from the extension); --range entire|inOut|workArea, or a custom
+                                a format. Run `exec export.formats` for supported IDs.
+                                The output extension supplies a default when recognized.
+                                --range entire|inOut|workArea, or a custom
                                 range in seconds; --settings is ExportSettings JSON merged over the
                                 preset; --scale renders at a fraction of the frame size (0.5 =
                                 half); --quality 0-100 for the formats that take one; --no-audio
@@ -137,13 +138,6 @@ fn diag(msg: std::fmt::Arguments) {
 fn usage(msg: impl std::fmt::Display) -> ! {
     diag(format_args!("filmcraft-cli: {msg}\nRun `filmcraft-cli help` for usage."));
     std::process::exit(2)
-}
-
-/// Read a file off the runtime thread: `cli` is async because MCP, bridge calls and control
-/// commands await, so a blocking `std::fs` read would stall every other task on that thread.
-async fn read_file(path: impl Into<std::path::PathBuf>) -> std::io::Result<Vec<u8>> {
-    let path = path.into();
-    tokio::task::spawn_blocking(move || std::fs::read(path)).await.map_err(std::io::Error::other)?
 }
 
 /// `read_file` for UTF-8 text.
@@ -242,8 +236,10 @@ fn format_for(path: &str) -> Option<&'static str> {
     Some(match ext.as_str() {
         "mp4" | "m4v" => "h264",
         "mov" => "prores",
-        "dv" | "dif" => "dv-raw",
         "mxf" => "mxf-op1a",
+        "wmv" | "asf" => "wmv",
+        "avi" => "dv",
+        "dv" | "dif" => "dv-raw",
         "png" => "png",
         "gif" => "gif",
         "wav" => "wav",
@@ -252,6 +248,15 @@ fn format_for(path: &str) -> Option<&'static str> {
         "aif" | "aiff" => "aiff",
         "m4a" | "aac" => "aac",
         "mp3" => "mp3",
+        "ac3" => "ac3",
+        "wv" => "wavpack",
+        "eac3" | "ec3" => "eac3",
+        "m2v" => "mpeg2",
+        "opus" => "opus",
+        "ogg" | "oga" => "vorbis",
+        "lc3" => "lc3",
+        "ldac" => "ldac",
+        "ivf" => "av2",
         _ => return None,
     })
 }
@@ -349,14 +354,14 @@ async fn cli_probe(a: &Args) {
 async fn cli_bench_decode(a: &Args) {
     let path = a.pos(1).unwrap_or_else(|| usage("bench-decode <media>"));
     let n: i64 = a.opt("--frames").and_then(|v| v.parse().ok()).unwrap_or(120);
-    let src = filmcraft_codecs::open_bytes(path, read_file(path).await.unwrap_or_else(|e| fail(e)).into()).unwrap_or_else(|e| fail(e));
+    let src = probe::open_source(path).unwrap_or_else(|e| fail(e));
     let rate = src.info().frame_rate();
     let t0 = std::time::Instant::now();
     for f in 0..n {
         src.video_frame(filmcraft_media::FrameRequest::full(rate.tick_of(f))).unwrap_or_else(|e| fail(e));
     }
     let dt = t0.elapsed().as_secs_f64();
-    outln!("{n} frames in {dt:.2}s → {:.1} fps (sequential, via Mp4Source)", n as f64 / dt);
+    outln!("{n} frames in {dt:.2}s → {:.1} fps (sequential decode)", n as f64 / dt);
     let t1 = std::time::Instant::now();
     let f = src.video_frame(filmcraft_media::FrameRequest::full(rate.tick_of(n / 2))).unwrap_or_else(|e| fail(e));
     let (w, h, _) = f.to_linear_f32_decimated(2);
@@ -806,6 +811,9 @@ mod format_tests {
     fn export_format_from_extension() {
         assert_eq!(super::format_for("out/clip.MXF"), Some("mxf-op1a"));
         assert_eq!(super::format_for("a.mov"), Some("prores"));
+        assert_eq!(super::format_for("clip.ASF"), Some("wmv"));
+        assert_eq!(super::format_for("clip.wmv"), Some("wmv"));
+        assert_eq!(super::format_for("clip.avi"), Some("dv"));
         assert_eq!(super::format_for("clip.dv"), Some("dv-raw"));
         assert_eq!(super::format_for("clip.DIF"), Some("dv-raw"));
         assert_eq!(super::format_for("noext"), None);

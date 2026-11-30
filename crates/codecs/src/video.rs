@@ -957,6 +957,7 @@ pub fn dnx_factory(e: &SampleEntry) -> Option<Result<Box<dyn VideoDecoder>>> {
 /// Our MPEG-1 / MPEG-2 video decoder (Main / 4:2:2 profile, field and frame pictures).
 pub struct Mpeg2Decoder {
     dec: craft_video::mpeg2::Decoder,
+    frame_rate: Option<filmcraft_time::FrameRate>,
     /// Sequence header (and extensions) fed after a reset, so a random-access point without its
     /// own sequence header decodes (MKV `CodecPrivate`, or the stream's first header).
     header: Vec<u8>,
@@ -964,10 +965,26 @@ pub struct Mpeg2Decoder {
 
 impl Mpeg2Decoder {
     pub fn new(header: Vec<u8>) -> Self {
-        let mut d = Self { dec: craft_video::mpeg2::Decoder::new(), header };
+        let mut d = Self { dec: craft_video::mpeg2::Decoder::new(), frame_rate: None, header };
         d.prime();
         d
     }
+
+    /// MPEG elementary and transport readers index pictures by presentation frame number.
+    pub(crate) fn with_frame_rate(mut self, rate: filmcraft_time::FrameRate) -> Self {
+        self.frame_rate = Some(rate);
+        self
+    }
+
+    fn output_picture(&self, picture: craft_video::mpeg2::Picture) -> DecodedFrame {
+        let pts = picture.pts;
+        let mut frame = mpeg2_to_video_frame(picture);
+        if let Some(rate) = self.frame_rate {
+            frame.pts = rate.tick_of(pts);
+        }
+        DecodedFrame { pts, frame, draft: false }
+    }
+
     fn prime(&mut self) {
         if !self.header.is_empty() {
             let _ = self.dec.decode(&self.header, 0);
@@ -1038,10 +1055,10 @@ pub fn mpeg2_pixel_format(info: &craft_video::mpeg2::SequenceInfo, field_order: 
 impl VideoDecoder for Mpeg2Decoder {
     fn decode(&mut self, sample: &[u8], pts: i64) -> Result<Vec<DecodedFrame>> {
         let pics = self.dec.decode(sample, pts).map_err(|e| CodecError::Decode(e.to_string()))?;
-        Ok(pics.into_iter().map(|p| DecodedFrame { pts: p.pts, frame: mpeg2_to_video_frame(p), draft: false }).collect())
+        Ok(pics.into_iter().map(|p| self.output_picture(p)).collect())
     }
     fn flush(&mut self) -> Vec<DecodedFrame> {
-        self.dec.flush().into_iter().map(|p| DecodedFrame { pts: p.pts, frame: mpeg2_to_video_frame(p), draft: false }).collect()
+        self.dec.flush().into_iter().map(|p| self.output_picture(p)).collect()
     }
     fn reset(&mut self) {
         self.dec.reset();

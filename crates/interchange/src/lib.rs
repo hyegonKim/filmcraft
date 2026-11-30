@@ -32,6 +32,7 @@ pub mod essence;
 pub mod fcp7;
 pub mod fcpxml;
 pub mod frameio;
+pub mod movavi;
 pub mod omf;
 pub mod otio;
 pub mod prproj;

@@ -10,13 +10,19 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-craft-audio = { workspace = true }
+craft-audio = { workspace = true, features = ["alac-encode", "ac3-encode", "eac3-encode"] }
+opus-pure = "0.2.5"
+lc3 = { workspace = true }
+wavicle = { workspace = true, features = ["encode"] }
 craft-video = { workspace = true }
+openjp2 = { workspace = true }
+oxideav-core = { workspace = true }
+oxideav-mpeg4video = { workspace = true }
 filmcraft-time = { workspace = true }
 filmcraft-frame = { workspace = true }
 filmcraft-color = { workspace = true }
 filmcraft-media = { workspace = true }
-craft-media = { workspace = true, features = ["mxf"] }
+craft-media = { workspace = true, features = ["matroska", "mxf"] }
 filmcraft-codecs = { workspace = true }
 filmcraft-project = { workspace = true }
 filmcraft-render = { workspace = true }
@@ -36,7 +42,22 @@ web-time = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "tiff", "bmp"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+filmcraft-bitstream = { workspace = true }
+rav1e = { version = "0.8.1", default-features = false }
+vorbis_rs = "0.5.6"
+pollster = "1"
+zvidlib-core = "0.5.0"
+zvidlib-vp8 = { version = "0.5.0", default-features = false }
+zvidlib-vp9-encoder = { version = "0.5.0", default-features = false }
 tempfile = "3"
+
+
+# The 0.7 DSP references SVE2 on Apple Silicon even though that variant is unavailable there.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+nanocodec = { version = "=0.6.0", default-features = false, features = ["vvc", "av2"] }
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(all(target_os = "macos", target_arch = "aarch64"))))'.dependencies]
+nanocodec = { workspace = true, features = ["vvc", "av2"] }
 
 [dev-dependencies]
 filmcraft-testkit = { workspace = true }

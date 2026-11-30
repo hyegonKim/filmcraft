@@ -5,15 +5,21 @@ hardware decoders. It provides container openers, GOP-aware video seeking, packe
 and standalone audio imports. See the crate-level API documentation in `src/lib.rs` and
 [`docs/architecture.md`](../../docs/architecture.md) for the source and decoder interfaces.
 
-## Raw DV25 import
+## Raw DV25
 
-Raw DIF streams (.dv and .dif) are opened by their DIF headers. The built-in decoder
-supports PAL 720×576 at 25 fps and NTSC 720×480 at 30000/1001 fps, 4:3 or 16:9 display
-aspect ratios, and embedded stereo 16-bit PCM at 32, 44.1 or 48 kHz. Video seeks
-read one independent DIF frame. Audio reads use the AAUX sample counts.
+Raw DIF streams (.dv and .dif) are opened by their DIF headers. The decoder supports
+PAL 720×576 at 25 fps and NTSC 720×480 at 30000/1001 fps, 4:3 or 16:9 display aspect
+ratios, and embedded stereo 16-bit PCM at 32, 44.1 or 48 kHz. Video seeks read one
+independent DIF frame. Audio reads use the AAUX sample counts.
 
-The decoder and encoder follow IEC 61834-2, IEC 61834-4 and SMPTE 314M. The tests use
-synthetic media and check both directions with FFmpeg's external DV encoder and decoder.
+The software codec reads PAL 4:2:0 and NTSC 4:1:1 DIF frames, including 8-8 and 2-4-8 DCT
+blocks. The encoder writes each picture with 8-8 DCT and optional 48 kHz 16-bit PCM.
+The coding and DIF layout follow [IEC 61834-2:1998](https://webstore.iec.ch/en/publication/5984).
+Auxiliary packs follow [IEC 61834-4:1998](https://webstore.iec.ch/en/publication/5987).
+The NTSC reader also accepts the 25 Mb/s 525/60 profile from
+[SMPTE 314M-2005](https://pub.smpte.org/pub/st314/st0314-2005_stable2013.pdf).
+
+The tests use synthetic media and check both directions with FFmpeg's external DV encoder and decoder.
 
 ## Symphonia audio failure handling (#2798)
 

@@ -30,6 +30,7 @@ filmcraft-color = { workspace = true }
 filmcraft-export = { workspace = true }
 filmcraft-frame = { workspace = true }
 filmcraft-isobmff = { workspace = true }
+filmcraft-media = { workspace = true }
 filmcraft-time = { workspace = true }
 log = { workspace = true }
 
@@ -42,6 +43,9 @@ objc2-video-toolbox = "0.3.2"
 # Windows: Media Foundation decoder MFTs + Direct3D 11 / DXVA through the official `windows` bindings
 # (MIT OR Apache-2.0; already in the lockfile through wgpu / winit).
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-core = "0.62"
+oxideav-avi = "0.0.11"
+oxideav-core = { workspace = true }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -50,6 +54,9 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_Media_DirectShow",
     "Win32_System_LibraryLoader",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -62,7 +69,6 @@ libloading = "0.8"
 [dev-dependencies]
 filmcraft-testkit = { workspace = true }
 tempfile = "3"
-filmcraft-media = { workspace = true }
 filmcraft-frame = { workspace = true }
 filmcraft-project = { workspace = true }
 filmcraft-render = { workspace = true }

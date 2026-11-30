@@ -869,7 +869,84 @@ pub struct AudioFileSource {
     samples: Vec<Vec<f32>>,
 }
 
+/// WavPack 4 & 5 Binary File / Block Format (2020), §4. APEv2 and ID3v1 follow the
+/// audio blocks, with ID3v1 last. Check tags only at a validated block boundary.
+fn is_wavpack_trailer(mut bytes: &[u8]) -> bool {
+    if let Some((before, id3)) = bytes.split_last_chunk::<128>()
+        && id3.starts_with(b"TAG")
+    {
+        bytes = before;
+    }
+    if bytes.is_empty() {
+        return true;
+    }
+    let Some(footer) = bytes.last_chunk::<32>() else { return false };
+    if !footer.starts_with(b"APETAGEX") {
+        return false;
+    }
+    let fields = footer[8..].as_chunks::<4>().0;
+    let (version, size, flags) = (u32::from_le_bytes(fields[0]), u32::from_le_bytes(fields[1]) as usize, u32::from_le_bytes(fields[3]));
+    const HAS_HEADER: u32 = 1 << 31;
+    const NO_FOOTER: u32 = 1 << 30;
+    const IS_HEADER: u32 = 1 << 29;
+    let header_size = if flags & HAS_HEADER != 0 { footer.len() } else { 0 };
+    if version != 2000 || flags & (NO_FOOTER | IS_HEADER) != 0 || size < footer.len() || bytes.len().checked_sub(header_size) != Some(size) {
+        return false;
+    }
+    if header_size == 0 {
+        return true;
+    }
+    let mut header = *footer;
+    header[20..24].copy_from_slice(&(flags | IS_HEADER).to_le_bytes());
+    bytes.starts_with(&header)
+}
+
 impl AudioFileSource {
+    fn decode_wavpack(name: &str, bytes: &[u8]) -> Result<Self> {
+        let wav_error = |e| CodecError::Decode(format!("WavPack: {e}"));
+        let mut frames = 0u64;
+        let mut trailer = bytes;
+        for block in wavicle::Blocks::new(bytes) {
+            if !trailer.starts_with(b"wvpk") {
+                break;
+            }
+            let header = block.map_err(wav_error)?.header;
+            trailer = trailer.get(header.block_len()..).ok_or_else(|| CodecError::Decode("WavPack block exceeds the file size".into()))?;
+            frames = frames.saturating_add(u64::from(header.block_samples));
+            if frames.saturating_mul(2) > MAX_WAVPACK_SAMPLES {
+                return Err(CodecError::Unsupported("WavPack exceeds the decoded PCM memory limit".into()));
+            }
+        }
+        if !is_wavpack_trailer(trailer) {
+            return Err(CodecError::Decode("invalid data after WavPack audio blocks".into()));
+        }
+        let audio = &bytes[..bytes.len() - trailer.len()];
+        let decoded = wavicle::decode_stream(audio).map_err(wav_error)?;
+        let (rate, channels, bits) = (decoded.sample_rate, decoded.channels as usize, decoded.bits_per_sample);
+        if rate == 0 || !(1..=2).contains(&channels) || !(1..=32).contains(&bits) || !decoded.samples.len().is_multiple_of(channels) {
+            return Err(CodecError::Decode("invalid WavPack PCM layout".into()));
+        }
+        let frames = decoded.samples.len() / channels;
+        let scale = (1u64 << (bits - 1)) as f32;
+        let mut samples: Vec<_> = (0..channels).map(|_| Vec::with_capacity(frames)).collect();
+        for frame in decoded.samples.chunks_exact(channels) {
+            for (&sample, plane) in frame.iter().zip(&mut samples) {
+                plane.push(if decoded.is_float { f32::from_bits(sample as u32) } else { sample as f32 / scale });
+            }
+        }
+        let info = MediaInfo {
+            name: name.to_string(),
+            kind: MediaKind::AudioOnly,
+            duration: Tick::from_units(frames as i64, i64::from(rate)),
+            video: None,
+            audio_streams: vec![AudioStreamInfo { sample_rate: rate, channels: decoded.channels, codec: "WavPack".into(), bits_per_sample: Some(bits) }],
+            container: "WavPack".into(),
+            start_timecode: None,
+            file_size: Some(bytes.len() as u64),
+        };
+        Ok(Self { info, rate, samples })
+    }
+
     pub fn decode(name: &str, bytes: Arc<[u8]>) -> Result<Self> {
         Self::decode_with(name, bytes, SymphoniaDecoder::new)
     }
@@ -882,8 +959,11 @@ impl AudioFileSource {
 
     fn decode_inner(name: &str, bytes: Arc<[u8]>, make_decoder: impl FnOnce(&CodecParameters) -> Result<SymphoniaDecoder>) -> Result<Self> {
         let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-        if ext == "mp3" {
-            let (audio, decoded) = craft_audio::decode(&bytes, Some("mp3")).map_err(|e| match e {
+        if ext == "wv" || bytes.starts_with(b"wvpk") {
+            return Self::decode_wavpack(name, &bytes);
+        }
+        if matches!(ext.as_str(), "mp3" | "ac3" | "eac3" | "ec3") {
+            let (audio, decoded) = craft_audio::decode(&bytes, Some(&ext)).map_err(|e| match e {
                 craft_audio::AudioError::Unsupported(message) | craft_audio::AudioError::TooLarge(message) => {
                     CodecError::Unsupported(format!("{name}: {message}"))
                 }
@@ -1045,6 +1125,8 @@ const MAX_ADTS_SAMPLES: usize = 1 << 30;
 /// Most samples (all channels together) a standalone file or an Ogg Vorbis stream keeps decoded in
 /// memory: the same 4 GiB of f32 as [`MAX_ADTS_SAMPLES`]. A file that decodes to more is refused.
 pub(crate) const MAX_DECODED_SAMPLES: usize = MAX_ADTS_SAMPLES;
+/// The whole-stream WavPack API holds integer PCM and the app's planar buffer at the same time.
+pub const MAX_WAVPACK_SAMPLES: u64 = 64 * 1024 * 1024;
 
 /// Whether `retained` samples plus `add` more stay within [`MAX_DECODED_SAMPLES`] (compact packets
 /// can decode to blocks far larger than themselves, so a small file could otherwise exhaust memory).
@@ -1170,7 +1252,9 @@ impl MediaSource for AudioFileSource {
 
 pub fn opener(name: &str, bytes: Arc<[u8]>) -> Option<std::result::Result<SharedSource, MediaError>> {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    if !matches!(ext.as_str(), "mp3" | "mp2" | "aac" | "flac" | "ogg" | "oga" | "aif" | "aiff" | "aifc") {
+    if !bytes.starts_with(b"wvpk")
+        && !matches!(ext.as_str(), "mp3" | "mp2" | "aac" | "flac" | "ogg" | "oga" | "aif" | "aiff" | "aifc" | "ac3" | "eac3" | "ec3" | "wv")
+    {
         return None;
     }
     Some(AudioFileSource::decode(name, bytes).map(|s| Arc::new(s) as SharedSource).map_err(Into::into))

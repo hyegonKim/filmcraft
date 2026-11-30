@@ -17,20 +17,36 @@ use std::io::Write;
 
 mod aac_out;
 mod audio_out;
+mod audio_packet_out;
 pub mod compressor;
 mod deflate;
+mod g711;
 mod job;
+mod jpeg2000_out;
+mod jpeg_xs_out;
+mod lc3_out;
 mod mp3_out;
+mod mpeg2_out;
+mod mpeg4_visual_out;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_file_out;
+#[cfg(not(target_arch = "wasm32"))]
+mod raw_dv_out;
+#[cfg(target_os = "windows")]
+pub use native_file_out::{NativeFileConfig, NativeFileWriter, register_native_file_writer};
+mod mxf_labels;
 mod mxf_out;
+mod opus_out;
 mod pace;
 mod pcm;
 mod pipeline;
 pub mod presets;
 mod raster;
-#[cfg(not(target_arch = "wasm32"))]
-mod raw_dv_out;
 pub mod settings;
 pub mod still;
+#[cfg(not(target_arch = "wasm32"))]
+mod vorbis_out;
+mod wavpack_out;
 pub use audio_out::LoudnessReport;
 pub use compressor::{
     DestinationBundle, DestinationOutput, HlsAudioGroup, HlsRendition, HlsSegment, ImfAssetTrack, ImfPackageSpec, ImfPackageXmls, ImfTrackKind,
@@ -52,14 +68,28 @@ use filmcraft_time::{FrameRate, Tick, TimeRange};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod av1;
+#[cfg(not(target_arch = "wasm32"))]
+mod av2_out;
 mod convert;
 mod encoders;
+#[cfg(any(unix, windows))]
+mod evc_out;
 mod format;
+#[cfg(any(unix, windows))]
+mod lcevc_out;
+#[cfg(any(unix, windows))]
+mod ldac_out;
 mod output;
 mod registry;
 mod run;
 mod stats;
 mod still_encode;
+#[cfg(not(target_arch = "wasm32"))]
+mod vpx_out;
+#[cfg(not(target_arch = "wasm32"))]
+mod vvc_out;
 
 pub use convert::{
     Matrix, Planes444, rgba_to_yuv420_8, rgba_to_yuv420_10, rgba_to_yuv422_10, rgbf_to_yuv420_8, rgbf_to_yuv420_10, rgbf_to_yuv422_10, to_yuv444_10,

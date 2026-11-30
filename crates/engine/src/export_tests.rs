@@ -484,6 +484,13 @@ fn verify_video_preset(name: &str, format: &str, format_name: &str, settings: &V
     let pixel_rate = (width * height) as f64 / (1920.0 * 1080.0) * (24000.0 / 1001.0) / 29.97;
     match format {
         "h264" => verify_h264_preset(name, format_name, settings, video, audio),
+        "hevc" => {
+            assert!(format_name.contains("mp4"), "{name}: {format_name}");
+            assert_eq!(video["codec_name"], "hevc", "{name}");
+            assert_eq!(video["profile"], "Main", "{name}");
+            assert_eq!(video["pix_fmt"], "yuv420p", "{name}");
+            assert_eq!(audio["codec_name"], "aac", "{name}");
+        }
         "prores" => verify_prores_preset(name, settings, video, audio, video_bitrate, pixel_rate, format_name),
         "dnxhr" => verify_dnx_preset(name, settings, video, audio, video_bitrate, pixel_rate),
         "apv" => verify_apv_preset(name, settings, video, audio, format_name),

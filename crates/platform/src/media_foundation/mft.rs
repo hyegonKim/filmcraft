@@ -31,6 +31,7 @@ use super::gpu::{Gpu, SurfaceFormat, ensure_com};
 type StartupFn = unsafe extern "system" fn(u32, u32) -> HRESULT;
 type CreateFn = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
 type CreateBufferFn = unsafe extern "system" fn(u32, *mut *mut c_void) -> HRESULT;
+type CreateAlignedBufferFn = unsafe extern "system" fn(u32, u32, *mut *mut c_void) -> HRESULT;
 type CreateManagerFn = unsafe extern "system" fn(*mut u32, *mut *mut c_void) -> HRESULT;
 type EnumFn = unsafe extern "system" fn(GUID, u32, *const MFT_REGISTER_TYPE_INFO, *const MFT_REGISTER_TYPE_INFO, *mut *mut *mut c_void, *mut u32) -> HRESULT;
 
@@ -39,6 +40,7 @@ pub struct MfApi {
     create_media_type: CreateFn,
     create_sample: CreateFn,
     create_memory_buffer: CreateBufferFn,
+    create_aligned_buffer: CreateAlignedBufferFn,
     create_manager: CreateManagerFn,
     enum_transforms: EnumFn,
 }
@@ -47,7 +49,7 @@ pub struct MfApi {
 ///
 /// # Safety
 /// `F` must be the `extern "system" fn` type that `name` really has.
-unsafe fn symbol<F: Copy>(module: HMODULE, name: PCSTR) -> Result<F, String> {
+pub(super) unsafe fn symbol<F: Copy>(module: HMODULE, name: PCSTR) -> Result<F, String> {
     if std::mem::size_of::<F>() != std::mem::size_of::<usize>() {
         return Err("not a function pointer type".into());
     }
@@ -80,6 +82,7 @@ fn load() -> Result<MfApi, String> {
                 create_media_type: symbol(module, PCSTR(c"MFCreateMediaType".as_ptr().cast()))?,
                 create_sample: symbol(module, PCSTR(c"MFCreateSample".as_ptr().cast()))?,
                 create_memory_buffer: symbol(module, PCSTR(c"MFCreateMemoryBuffer".as_ptr().cast()))?,
+                create_aligned_buffer: symbol(module, PCSTR(c"MFCreateAlignedMemoryBuffer".as_ptr().cast()))?,
                 create_manager: symbol(module, PCSTR(c"MFCreateDXGIDeviceManager".as_ptr().cast()))?,
                 enum_transforms: symbol(module, PCSTR(c"MFTEnumEx".as_ptr().cast()))?,
             },
@@ -94,7 +97,7 @@ fn load() -> Result<MfApi, String> {
 }
 
 /// An out-pointer COM creation function's result as an interface.
-fn made<T: Interface>(hr: HRESULT, raw: *mut c_void, what: &str) -> Result<T, String> {
+pub(super) fn made<T: Interface>(hr: HRESULT, raw: *mut c_void, what: &str) -> Result<T, String> {
     if hr.is_err() || raw.is_null() {
         return Err(format!("{what} failed ({hr:?})"));
     }
@@ -114,7 +117,7 @@ impl MfApi {
         Ok(manager)
     }
 
-    fn media_type(&self) -> Result<IMFMediaType, String> {
+    pub(super) fn media_type(&self) -> Result<IMFMediaType, String> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: the out-pointer refers to a live local.
         let hr = unsafe { (self.create_media_type)(&mut raw) };
@@ -122,7 +125,7 @@ impl MfApi {
     }
 
     /// An input sample holding a copy of `data`, timestamped `time`.
-    fn sample_of(&self, data: &[u8], time: i64) -> Result<IMFSample, String> {
+    pub(super) fn sample_of(&self, data: &[u8], time: i64) -> Result<IMFSample, String> {
         let len = u32::try_from(data.len()).map_err(|_| "sample is too large".to_string())?;
         let mut raw = std::ptr::null_mut();
         // SAFETY: the out-pointer refers to a live local.
@@ -150,8 +153,23 @@ impl MfApi {
         Ok(sample)
     }
 
+    /// A caller-owned output sample for a software decoder accepting up to 512-byte alignment.
+    pub(super) fn output_sample(&self, len: u32) -> Result<IMFSample, String> {
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: raw is a live out-pointer; 0x1ff is MF_512_BYTE_ALIGNMENT.
+        let hr = unsafe { (self.create_aligned_buffer)(len, 0x1ff, &mut raw) };
+        let buffer: IMFMediaBuffer = made(hr, raw, "MFCreateAlignedMemoryBuffer")?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: raw is a live sample out-pointer.
+        let hr = unsafe { (self.create_sample)(&mut raw) };
+        let sample: IMFSample = made(hr, raw, "MFCreateSample")?;
+        // SAFETY: both objects are live and the sample acquires its own buffer reference.
+        unsafe { sample.AddBuffer(&buffer) }.map_err(|e| e.to_string())?;
+        Ok(sample)
+    }
+
     /// The decoder MFTs taking input of `subtype`, hardware ones first, as activation objects.
-    fn decoders(&self, subtype: GUID) -> Result<Vec<IMFActivate>, String> {
+    pub(super) fn decoders(&self, subtype: GUID) -> Result<Vec<IMFActivate>, String> {
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
         let flags = MFT_ENUM_FLAG(MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
         let (mut list, mut count) = (std::ptr::null_mut::<*mut c_void>(), 0u32);
