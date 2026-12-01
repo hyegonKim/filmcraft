@@ -305,10 +305,49 @@ fn native_options(agent: bool) -> eframe::NativeOptions {
     }
 }
 
+fn import_launch_media(session: &mut Session, media: Vec<String>) {
+    if media.is_empty() {
+        return;
+    }
+    let (mpacks, regular_media): (Vec<String>, Vec<String>) = media.into_iter().partition(|p| p.to_ascii_lowercase().ends_with(".mpack"));
+    for pack_path in mpacks {
+        if let Err(e) = session.execute("movavi.importPack", json!({"path": pack_path})) {
+            log::error!("failed to import Movavi pack: {e}");
+        }
+    }
+    if !regular_media.is_empty() {
+        let _ = session.execute("file.import", json!({"paths": regular_media}));
+    }
+}
+
+fn apply_launch_workflow(app: &mut FilmcraftApp, workflow: Option<&str>) {
+    let Some(slug) = workflow else { return };
+    match slug {
+        "new-project" => {
+            if app.session.active_sequence().is_none() {
+                let _ = app.session.execute("sequence.new", json!({}));
+            }
+        }
+        "montage-wizard" | "inspect-extensions" => {
+            app.ui.movavi.studio_open = true;
+            app.ui.movavi.studio_tab = 0;
+        }
+        "superspeed-convert" => {
+            app.ui.movavi.studio_open = true;
+            app.ui.movavi.studio_tab = 1;
+        }
+        "screen-webcam-capture" => {
+            app.ui.movavi.studio_open = true;
+            app.ui.movavi.studio_tab = 2;
+        }
+        _ => log::warn!("unknown FilmCraft workflow `{slug}`"),
+    }
+}
+
 /// Creates the app once eframe has its window and graphics device; sets `created` when it runs,
 /// and confirms the graphics mode once two frames have painted.
 fn app_creator(launch: Launch, graphics: graphics::GraphicsStart, created: Arc<AtomicBool>) -> eframe::AppCreator<'static> {
-    let Launch { control_port, control_input_only, files, demo, startup_flag, recover, data_dir, graphics: _ } = launch;
+    let Launch { control_port, control_input_only, files, demo, startup_flag, recover, data_dir, graphics: _, workflow } = launch;
     Box::new(move |cc| {
         filmcraft_ui_egui::install_ime_reset_callbacks(&cc.egui_ctx);
         created.store(true, Ordering::Relaxed);
@@ -365,9 +404,7 @@ fn app_creator(launch: Launch, graphics: graphics::GraphicsStart, created: Arc<A
         } else if demo {
             let _ = session.execute("file.openDemoProject", json!({}));
         }
-        if !media.is_empty() {
-            let _ = session.execute("file.import", json!({"paths": media}));
-        }
+        import_launch_media(&mut session, media);
         if recover == Some(true) && !session.recovery_candidates().is_empty() {
             let id = session.recovery_candidates()[0].id.clone();
             match session.execute("file.recover", json!({"id": id})) {
@@ -376,6 +413,7 @@ fn app_creator(launch: Launch, graphics: graphics::GraphicsStart, created: Arc<A
             }
         }
         let mut app = FilmcraftApp::new(session);
+        apply_launch_workflow(&mut app, workflow.as_deref());
         app.set_startup_update_check(true);
         app.graphics_notice = notice;
         if recover == Some(false) {

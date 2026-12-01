@@ -23,6 +23,7 @@ Options:
                      dx12 (Windows), low-power (Linux),
                      software (Windows, Linux);
                      `--graphics default` undoes an automatic fallback
+  --workflow <slug>  open directly into a Creator Hub workflow
   --version          print the version and exit
   -h, --help         print this help and exit
 ";
@@ -49,6 +50,8 @@ pub struct Launch {
     pub data_dir: Option<std::path::PathBuf>,
     /// `--graphics <mode>`: start with this graphics mode and keep it (see `graphics.rs`).
     pub graphics: Option<crate::graphics::Mode>,
+    /// `--workflow <slug>`: Creator Hub quick workflow (`new-project`, `montage-wizard`, `superspeed-convert`, `screen-webcam-capture`).
+    pub workflow: Option<String>,
 }
 
 /// Parse the arguments after the program name. `env_control_port` is the value of
@@ -72,6 +75,7 @@ pub fn parse(env_control_port: Option<String>, args: impl IntoIterator<Item = Os
         recover: None,
         data_dir: None,
         graphics: None,
+        workflow: None,
     };
     let (mut help, mut version) = (false, false);
     let mut args = args.into_iter();
@@ -94,6 +98,14 @@ pub fn parse(env_control_port: Option<String>, args: impl IntoIterator<Item = Os
             "--graphics" => {
                 let name = args.next().ok_or("--graphics needs a mode: default, dx12, low-power or software")?;
                 l.graphics = Some(graphics_mode(&name.to_string_lossy())?);
+            }
+            "--workflow" => {
+                let raw_slug = args.next().ok_or("--workflow needs a workflow slug")?;
+                let slug = raw_slug.to_string_lossy().trim().to_string();
+                if slug.is_empty() || slug.starts_with('-') {
+                    return Err("--workflow needs a workflow slug".into());
+                }
+                l.workflow = Some(slug);
             }
             // everything after `--` is a file, whatever it looks like
             "--" => l.files.extend(args.by_ref().map(|f| f.to_string_lossy().into_owned())),
@@ -124,7 +136,13 @@ pub fn parse(env_control_port: Option<String>, args: impl IntoIterator<Item = Os
 /// a new, unsaved import). The extension's case does not matter: Windows file associations and the
 /// Linux MIME glob start the app for `CUT.FCPROJ` too (#850).
 pub fn is_project(path: &str) -> bool {
-    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("fcproj") || e.eq_ignore_ascii_case("prproj"))
+    Path::new(path).extension().is_some_and(|e| {
+        e.eq_ignore_ascii_case("fcproj")
+            || e.eq_ignore_ascii_case("prproj")
+            || e.eq_ignore_ascii_case("mepx")
+            || e.eq_ignore_ascii_case("mepb")
+            || e.eq_ignore_ascii_case("mepj")
+    })
 }
 
 /// `path` made absolute against the working directory, so a project or media file named relative
@@ -237,7 +255,8 @@ mod tests {
                 startup_flag: false,
                 recover: None,
                 data_dir: None,
-                graphics: None
+                graphics: None,
+                workflow: None,
             }
         );
         let l = launch(&["--control", "9876", "--empty", "--no-recover", "--data-dir", "/tmp/fc", "cut.fcproj", "a.mp4"]);
@@ -270,12 +289,31 @@ mod tests {
     /// imported as a media file instead of opened (#850).
     #[test]
     fn a_project_is_recognised_whatever_the_case_of_its_extension() {
-        for p in ["cut.fcproj", "CUT.FCPROJ", "Cut.FcProj", "/edits/a b.fcproj", r"C:\Edits\CUT.FCPROJ", "edit.prproj", "EDIT.PRPROJ"] {
+        for p in [
+            "cut.fcproj",
+            "CUT.FCPROJ",
+            "Cut.FcProj",
+            "/edits/a b.fcproj",
+            r"C:\Edits\CUT.FCPROJ",
+            "edit.prproj",
+            "EDIT.PRPROJ",
+            "vlog.mepx",
+            "VLOG.MEPB",
+            "legacy.mepj",
+        ] {
             assert!(is_project(p), "{p}");
         }
-        for p in ["cut.mp4", "fcproj", ".fcproj", "a.fcproj.mov", "a.fcprojx", "a.prproj.zip", ""] {
+        for p in ["cut.mp4", "fcproj", ".fcproj", "a.fcproj.mov", "a.fcprojx", "a.prproj.zip", "pack.mpack", ""] {
             assert!(!is_project(p), "{p}");
         }
+    }
+
+    #[test]
+    fn workflow_flag_parses_slug_and_rejects_missing_value() {
+        assert_eq!(launch(&["--workflow", "montage-wizard"]).workflow.as_deref(), Some("montage-wizard"));
+        assert!(parse_args(&["--workflow"]).is_err());
+        assert!(parse_args(&["--workflow", "--demo"]).is_err());
+        assert!(USAGE.contains("--workflow"));
     }
 
     /// Relative launch paths were opened and imported as given, so the project's media paths and

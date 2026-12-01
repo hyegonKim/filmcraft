@@ -9,10 +9,15 @@
 //! - **`.mepx` / `.mpack` Engine Commands**: `movavi.inspectPack`, `movavi.importProject`, `movavi.exportProject`
 
 use filmcraft_geom::Vec2;
+use filmcraft_interchange::movavi::MovaviStoreCategory;
 use filmcraft_interchange::{ExportOptions, ImportOptions, movavi};
 use filmcraft_project::graphic::{ensure_layer_uids, new_text_layer};
-use filmcraft_project::{ClipId, ItemId, Label, Marker, MarkerId, MarkerKind, Track, TrackId, TrackItem, TrackKind, Transition, TransitionAlign, TransitionId};
-use filmcraft_time::{Tick, TimeRange};
+use filmcraft_project::graphic_design::SourceGraphic;
+use filmcraft_project::gtemplate::base64_decode;
+use filmcraft_project::{
+    ClipId, ItemId, ItemKind, Label, Marker, MarkerId, MarkerKind, Track, TrackId, TrackItem, TrackKind, Transition, TransitionAlign, TransitionId,
+};
+use filmcraft_time::{FrameRate, Tick, TimeRange};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -32,7 +37,8 @@ fn query(id: &'static str, label: &'static str, params: &'static str, run: Run) 
 
 pub(crate) fn commands() -> Vec<CommandSpec> {
     vec![
-        query("movavi.inspectPack", "Inspect Movavi Effect Pack", r#"{"json":str?,"path":str?}"#, cmd_inspect_pack),
+        query("movavi.inspectPack", "Inspect Movavi Effect Pack", r#"{"json":str?,"path":str?,"base64":str?}"#, cmd_inspect_pack),
+        spec("movavi.importPack", "Import Movavi Effect Pack (.mpack)…", &["File"], r#"{"path":str?,"base64":str?}"#, always, cmd_import_pack),
         spec("movavi.importProject", "Import Movavi Project (.mepx)…", &["File"], r#"{"path":str?,"data":str?}"#, always, cmd_import_project),
         spec("movavi.exportProject", "Export Movavi Project (.mepx)…", &["File", "Export"], r#"{"path":str?}"#, has_seq, cmd_export_project),
         query("montage.themes", "List Montage Wizard Themes", "{}", cmd_montage_themes),
@@ -1148,18 +1154,154 @@ pub fn detect_aspect_mismatch(clip_w: u32, clip_h: u32, seq_w: u32, seq_h: u32) 
 // Engine Command Handlers
 // ---------------------------------------------------------------------------------------------
 
+fn extract_mpack_manifest_and_entries(s: &Session, p: &Value, cmd: &str) -> Result<(movavi::MovaviPackManifest, Vec<crate::drfx_zip::ZipEntry>)> {
+    if let Some(j) = str_p(p, "json") {
+        let manifest = movavi::inspect_movavi_pack_json(j).map_err(|e| bad(cmd, e.to_string()))?;
+        return Ok((manifest, Vec::new()));
+    }
+    let bytes = if let Some(b64) = str_p(p, "base64") {
+        base64_decode(b64).ok_or_else(|| bad(cmd, "invalid base64 `.mpack` payload"))?
+    } else if let Some(path) = str_p(p, "path") {
+        s.services.read_file(path).map_err(|e| bad(cmd, format!("cannot read `{path}`: {e}")))?
+    } else {
+        return Err(bad(cmd, "supply `path`, `base64`, or `json`"));
+    };
+
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        let entries = crate::drfx_zip::read_zip_entries(&bytes).map_err(|e| bad(cmd, format!("invalid `.mpack` ZIP archive: {e}")))?;
+        let cfg_entry = entries
+            .iter()
+            .find(|e| {
+                let low = e.name.to_ascii_lowercase();
+                low == "config_v4/config.json" || low == "config.json" || low.ends_with("/config.json")
+            })
+            .ok_or_else(|| bad(cmd, "`.mpack` archive does not contain `config_V4/config.json` or `config.json`"))?;
+        let json_str = std::str::from_utf8(&cfg_entry.data).map_err(|e| bad(cmd, format!("invalid UTF-8 in `.mpack` config.json: {e}")))?;
+        let manifest = movavi::inspect_movavi_pack_json(json_str).map_err(|e| bad(cmd, e.to_string()))?;
+        return Ok((manifest, entries));
+    }
+
+    let raw_json = String::from_utf8(bytes).map_err(|e| bad(cmd, format!("invalid UTF-8 in Movavi pack manifest: {e}")))?;
+    let manifest = movavi::inspect_movavi_pack_json(&raw_json).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok((manifest, Vec::new()))
+}
+
 fn cmd_inspect_pack(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "movavi.inspectPack";
-    let raw_json = if let Some(j) = str_p(p, "json") {
-        j.to_string()
-    } else if let Some(path) = str_p(p, "path") {
-        let bytes = s.services.read_file(path).map_err(|e| bad(CMD, format!("cannot read `{path}`: {e}")))?;
-        String::from_utf8(bytes).map_err(|e| bad(CMD, format!("invalid UTF-8 in `{path}`: {e}")))?
-    } else {
-        return Err(bad(CMD, "supply `json` or `path` to Movavi `config.json`"));
-    };
-    let manifest = movavi::inspect_movavi_pack_json(&raw_json).map_err(|e| bad(CMD, e.to_string()))?;
-    serde_json::to_value(&manifest).map_err(|e| EngineError::Other(e.to_string()))
+    let (manifest, entries) = extract_mpack_manifest_and_entries(s, p, CMD)?;
+    let mut out = serde_json::to_value(&manifest).map_err(|e| EngineError::Other(e.to_string()))?;
+    if !entries.is_empty()
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("archiveEntries".into(), json!(entries.len()));
+    }
+    Ok(out)
+}
+
+fn cmd_import_pack(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "movavi.importPack";
+    let (manifest, entries) = extract_mpack_manifest_and_entries(s, p, CMD)?;
+
+    let mut lut_files = Vec::new();
+    let luts_dir = s.prefs_path.as_ref().and_then(|pp| pp.parent()).map(|d| d.join("LUTs"));
+    for ent in &entries {
+        if ent.name.to_ascii_lowercase().ends_with(".cube") {
+            let fname = ent.name.rsplit('/').next().unwrap_or(&ent.name).to_string();
+            if let Some(dir) = &luts_dir {
+                let dst = dir.join(&fname).to_string_lossy().into_owned();
+                let _ = s.services.write_file(&dst, &ent.data);
+            }
+            lut_files.push(fname);
+        }
+    }
+
+    let (w, h, rate) =
+        s.active_sequence().map_or((1920, 1080, FrameRate::FPS_30), |seq| (seq.settings.width.max(320), seq.settings.height.max(240), seq.settings.frame_rate));
+    let bin_label = format!("Movavi Pack: {}", manifest.title);
+
+    let (bin_id, created_ids) = s.edit(&format!("Import Movavi Pack: {}", manifest.title), |proj, st| {
+        let bid = proj.add_bin(&bin_label, None);
+        let mut ids = Vec::new();
+        for item in &manifest.items {
+            if matches!(
+                item.category,
+                MovaviStoreCategory::Titles | MovaviStoreCategory::Callouts | MovaviStoreCategory::Stickers | MovaviStoreCategory::IntroOutro
+            ) {
+                let mut layers =
+                    vec![new_text_layer(&item.title, Vec2::new(f64::from(w) * 0.5, f64::from(h) * 0.5), (f64::from(h) * 0.065).clamp(24.0, 120.0))];
+                ensure_layer_uids(&mut layers);
+                let gid = proj.add_item(&item.title, Label::Lavender, ItemKind::Graphic { width: w, height: h, rate }, Some(bid));
+                if let Some(pi) = proj.item_mut(gid) {
+                    pi.metadata.insert("movavi.packId".into(), manifest.pack_id.clone());
+                    pi.metadata.insert("movavi.category".into(), item.category.label().into());
+                    if !item.resource_path.is_empty() {
+                        pi.metadata.insert("movavi.resourcePath".into(), item.resource_path.clone());
+                    }
+                }
+                proj.source_graphics.insert(gid, SourceGraphic { layers, meta: None });
+                ids.push(gid);
+            }
+        }
+        st.project_selection.clone_from(&ids);
+        Ok((bid, ids))
+    })?;
+
+    Ok(json!({
+        "packId": manifest.pack_id,
+        "title": manifest.title,
+        "vendor": manifest.vendor,
+        "bin": bin_id.0,
+        "entriesCount": entries.len(),
+        "manifestItems": manifest.items.len(),
+        "graphicsCreated": created_ids.len(),
+        "graphicItems": created_ids.iter().map(|i| i.0).collect::<Vec<_>>(),
+        "lutsFound": lut_files.len(),
+        "lutFiles": lut_files,
+    }))
+}
+
+pub(crate) fn open_movavi_project_bytes(s: &mut Session, path: &str, bytes: &[u8]) -> Result<Value> {
+    let p = std::path::Path::new(path);
+    let document = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let stem = p.file_stem().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty());
+    let project_name = stem.clone().unwrap_or_else(|| "Movavi Project".into());
+    let opts = ImportOptions { base_dir: document.parent().map(|d| d.to_string_lossy().into_owned()), name: stem, edl_frame_rate: None };
+    let (fragment, report) = movavi::import(bytes, &opts).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    for item in fragment.project.items.values() {
+        if let ItemKind::Sequence(seq) = &item.kind {
+            seq.settings.validate().map_err(|e| EngineError::Other(format!("{path}: invalid imported sequence settings: {e}")))?;
+        }
+    }
+
+    let mut project = filmcraft_project::Project::new(&project_name);
+    let before: std::collections::HashSet<ItemId> = project.items.keys().copied().collect();
+    let seqs = filmcraft_interchange::merge_into(&mut project, fragment, None);
+    project.resolve_placed_auto_points(
+        |seq| !before.contains(&seq),
+        |source| !matches!(&source.kind, ItemKind::Media(m) if matches!(m.media, filmcraft_project::MediaRef::File { .. })),
+    );
+    crate::commands::install_project(s, project, None, true);
+    if let Some(&seq) = seqs.first() {
+        s.state.active_sequence = Some(seq);
+        s.state.open_sequences = vec![seq];
+        s.events.push(crate::Event::OpenSequence(seq));
+    }
+    s.history = Default::default();
+    s.history.limit = 200;
+    s.saved_revision = s.revision;
+    let missing = crate::relink::on_open(s);
+    let msgs: Vec<String> = report.entries.iter().map(|e| e.message.clone()).collect();
+    Ok(json!({
+        "path": path,
+        "imported": {
+            "format": "Movavi Project",
+            "sequences": seqs.iter().map(|i| i.0).collect::<Vec<_>>(),
+            "report": msgs,
+        },
+        "schemaVersion": filmcraft_format::SCHEMA_VERSION,
+        "migrated": false,
+        "missingMedia": missing,
+    }))
 }
 
 fn cmd_import_project(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1877,5 +2019,85 @@ mod tests {
         }
         let cache_res = s.execute("movavi.clearPreviewCache", json!({})).expect("clearPreviewCache");
         assert!(cache_res.get("deletedFiles").is_some());
+    }
+
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &(name, data) in entries {
+            let nb = name.as_bytes();
+            let sz = data.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes()); // local file header sig
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method = 0 (stored)
+            out.extend_from_slice(&0u16.to_le_bytes()); // mtime
+            out.extend_from_slice(&0u16.to_le_bytes()); // mdate
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc32 (unchecked on stored)
+            out.extend_from_slice(&sz.to_le_bytes()); // comp_sz
+            out.extend_from_slice(&sz.to_le_bytes()); // uncomp_sz
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra_len
+            out.extend_from_slice(nb);
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    #[test]
+    fn imports_mpack_zip_into_bin_with_source_graphics_and_opens_mepx_via_file_open() {
+        use filmcraft_project::gtemplate::base64_encode;
+
+        let mut s = Session::default();
+        s.execute("file.openDemoProject", json!({})).expect("open demo");
+        let before = s.project.to_json();
+
+        let cfg = json!({
+            "id": "com.movavi.pack.cinema27",
+            "title": "Cinema Pack 27",
+            "vendor": "Movavi Effects Store",
+            "titles": [
+                { "id": "t_hero", "title": "Cinema Opener", "path": "titles/opener.json" }
+            ],
+            "callouts": [
+                { "id": "c_pin", "title": "Location Pin", "path": "callouts/pin.json" }
+            ],
+            "luts": [
+                { "id": "l_warm", "title": "Cinema Warm", "path": "luts/cinema_warm.cube" }
+            ]
+        });
+        let cfg_bytes = serde_json::to_vec(&cfg).expect("cfg json");
+        let cube_bytes = b"TITLE \"Cinema Warm\"\nLUT_3D_SIZE 2\n0 0 0\n1 1 1\n";
+        let mpack_zip = build_stored_zip(&[("config_V4/config.json", &cfg_bytes), ("luts/cinema_warm.cube", cube_bytes)]);
+        let b64 = base64_encode(&mpack_zip);
+
+        let inspect_res = s.execute("movavi.inspectPack", json!({"base64": b64})).expect("inspect .mpack zip");
+        assert_eq!(inspect_res["archiveEntries"], 2);
+        assert_eq!(inspect_res["title"], "Cinema Pack 27");
+
+        let imp_res = s.execute("movavi.importPack", json!({"base64": b64})).expect("import .mpack zip");
+        assert_eq!(imp_res["packId"], "com.movavi.pack.cinema27");
+        assert_eq!(imp_res["graphicsCreated"], 2);
+        assert_eq!(imp_res["lutsFound"], 1);
+        let bin_id = filmcraft_project::BinId(imp_res["bin"].as_u64().expect("bin id"));
+        let bin = s.project.root.find_bin(bin_id).expect("created Movavi Pack bin");
+        assert_eq!(bin.name, "Movavi Pack: Cinema Pack 27");
+        assert_eq!(bin.children.len(), 2);
+
+        s.execute("edit.undo", json!({})).expect("undo mpack import");
+        assert_eq!(s.project.to_json(), before);
+
+        // Direct `file.open` on a `.mepx` timeline document
+        let tmp_mepx = std::env::temp_dir().join(format!("filmcraft_open_test_{}.mepx", std::process::id()));
+        let mepx_doc = json!({
+            "format": "mepx",
+            "project": { "title": "Direct Open MEPX", "resolution": { "width": 1920, "height": 1080 }, "fps": 30.0 },
+            "timeline": { "tracks": [{ "type": "title", "name": "Titles", "clips": [{ "type": "title", "start": 0.0, "duration": 2.0, "text": "Hello Movavi" }] }] }
+        });
+        std::fs::write(&tmp_mepx, serde_json::to_vec(&mepx_doc).expect("mepx bytes")).expect("write tmp mepx");
+        let tmp_str = tmp_mepx.to_string_lossy().into_owned();
+        let open_res = s.execute("file.open", json!({"path": tmp_str})).expect("file.open on .mepx");
+        let _ = std::fs::remove_file(&tmp_mepx);
+        assert_eq!(open_res["imported"]["format"], "Movavi Project");
+        assert!(s.active_sequence().is_some());
     }
 }

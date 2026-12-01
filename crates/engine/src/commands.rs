@@ -5386,11 +5386,18 @@ fn is_premiere_project_path(path: &str) -> bool {
     std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("prproj"))
 }
 
+fn is_movavi_project_path(path: &str) -> bool {
+    std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("mepx") || e.eq_ignore_ascii_case("mepb") || e.eq_ignore_ascii_case("mepj"))
+}
+
 fn write_project(s: &mut Session, path: &str, adopt: bool) -> Result<Value> {
     // FilmCraft projects are not Premiere projects: writing one under a `.prproj` name would make a
     // file Premiere cannot open (and could replace the user's Premiere project).
     if is_premiere_project_path(path) {
         return Err(EngineError::Other(format!("{path}: FilmCraft cannot write Premiere projects; save as .fcproj")));
+    }
+    if is_movavi_project_path(path) {
+        return Err(EngineError::Other(format!("{path}: save native projects as .fcproj, or use movavi.exportProject for .mepx")));
     }
     let t0 = web_time::Instant::now();
     // Save As renames the project after its new file (not an edit: no undo step, not dirty).
@@ -5462,6 +5469,9 @@ pub(crate) fn install_project(s: &mut Session, proj: filmcraft_project::Project,
 
 fn open_project(s: &mut Session, path: &str) -> Result<Value> {
     let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    if is_movavi_project_path(path) || (filmcraft_format::decode(&bytes).is_err() && filmcraft_interchange::movavi::is_movavi_project(&bytes, None)) {
+        return crate::movavi_editor::open_movavi_project_bytes(s, path, &bytes);
+    }
     // A Premiere project (or another interchange document) opens as a new, unsaved project. It
     // replaces the open one only once the whole document has been read: one that cannot be read is
     // an error, and the open project, its history and its path stay as they were.

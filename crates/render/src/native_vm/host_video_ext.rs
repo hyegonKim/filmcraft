@@ -47,6 +47,21 @@ const CB_VS_MAP_GET_NODE: u32 = 847;
 const CB_VS_CREATE_VIDEO_FILTER_EX: u32 = 848;
 const CB_VS_CREATE_VIDEO_FILTER_EX2: u32 = 849;
 
+const CB_AVS_NOOP_ZERO: u32 = 860;
+const CB_AVS_GET_CPU_FLAGS: u32 = 861;
+const CB_AVS_SAVE_STRING: u32 = 862;
+const CB_AVS_ADD_FUNCTION: u32 = 863;
+const CB_AVS_NEW_VIDEO_FRAME: u32 = 864;
+const CB_AVS_MAKE_WRITABLE: u32 = 865;
+const CB_AVS_BIT_BLT: u32 = 866;
+const CB_AVS_GET_LINKAGE: u32 = 867;
+const CB_AVS_THROW_ERROR: u32 = 868;
+const CB_AVS_CLIP_GET_VERSION: u32 = 870;
+const CB_AVS_CLIP_GET_FRAME: u32 = 871;
+const CB_AVS_CLIP_GET_VIDEO_INFO: u32 = 872;
+
+const AVS_CS_BGR32: i32 = 0x5000_0002;
+
 const SRC_NODE_HANDLE: u64 = 0x0000_0000_7000_0001;
 const OUT_NODE_HANDLE: u64 = 0x0000_0000_7000_0002;
 const CORE_HANDLE: u64 = 0x0000_0000_7000_0010;
@@ -441,26 +456,9 @@ impl VideoExtDllHost {
             return Ok(Self { binary: bytes, summary, companions, limits });
         }
 
-        if info.exports.contains_key("AvisynthPluginInit3") || info.exports.contains_key("_AvisynthPluginInit3") {
-            let stem = stem_from_hint(file_hint, "AviSynthPlugin");
-            return Ok(Self {
-                summary: VideoExtDllSummary {
-                    plugin_format: PluginFormat::VapourSynth,
-                    binary_format: info.format,
-                    arch: info.arch,
-                    guest_os: info.os,
-                    identifier: format!("avs.{stem}"),
-                    plugin_namespace: stem.to_ascii_lowercase(),
-                    description: format!("AviSynth+ 64-bit C++ filter plugin ({stem})"),
-                    module_category: "VideoFilter".into(),
-                    registered_filters: Vec::new(),
-                    rtti_classes: scan_movavi_or_cpp_rtti(&bytes),
-                    companion_libraries: companion_names,
-                },
-                binary: bytes,
-                companions,
-                limits,
-            });
+        if let Some(avs_entry) = info.exports.get("AvisynthPluginInit3").or_else(|| info.exports.get("_AvisynthPluginInit3")).copied() {
+            let summary = probe_avisynth(&info, avs_entry, mem, &bytes, &companions, file_hint, limits)?;
+            return Ok(Self { binary: bytes, summary, companions, limits });
         }
 
         if is_movavi_module(&info, &bytes) {
@@ -479,19 +477,26 @@ impl VideoExtDllHost {
         &self.companions
     }
 
-    /// Executes a registered 64-bit **VapourSynth R4 (`VSAPI` v4)** filter function (`filter_name` or
-    /// the first registered filter if `None`) on `input` at `frame_num` inside the Zero-JIT pure-Rust VM!
+    /// Executes a registered 64-bit **VapourSynth R4 (`VSAPI` v4)** or **AviSynth+ (`AvisynthPluginInit3`)**
+    /// filter function (`filter_name` or the first registered filter if `None`) on `input` at `frame_num`
+    /// inside the Zero-JIT pure-Rust VM!
     pub fn render_filter(&self, filter_name: Option<&str>, input: &RgbaFrame, frame_num: i32, params: &BTreeMap<String, f64>) -> Result<RgbaFrame> {
         let w = input.width.max(1);
         let h = input.height.max(1);
         let mut mem = PagedMemory::new(self.limits.max_memory_bytes);
         let (info, _) = load_any_image(&self.binary, &mut mem)?;
+        if let Some(avs_entry) = info.exports.get("AvisynthPluginInit3").or_else(|| info.exports.get("_AvisynthPluginInit3")).copied()
+            && !info.exports.contains_key("VapourSynthPluginInit2")
+            && !info.exports.contains_key("_VapourSynthPluginInit2")
+        {
+            return self.render_avisynth_filter((info, mem), avs_entry, filter_name, input, frame_num, params);
+        }
         let vs_entry = info
             .exports
             .get("VapourSynthPluginInit2")
             .or_else(|| info.exports.get("_VapourSynthPluginInit2"))
             .copied()
-            .ok_or_else(|| PluginHostError::MissingEntrypoint("VapourSynthPluginInit2 required for VapourSynth frame execution".into()))?;
+            .ok_or_else(|| PluginHostError::MissingEntrypoint("VapourSynthPluginInit2 or AvisynthPluginInit3 required for frame execution".into()))?;
 
         let mut vm = GuestVm::new(info.arch, info.os, mem, self.limits);
         link_and_init_all(&mut vm, &info, &self.companions, true)?;
@@ -571,6 +576,91 @@ impl VideoExtDllHost {
             let _ = vm.call_guest(fn_free, &[inst_data, CORE_HANDLE, vsapi_ptr], &mut exec);
         }
         Ok(rendered)
+    }
+
+    fn render_avisynth_filter(
+        &self,
+        loaded: (super::LoadedImageInfo, PagedMemory),
+        avs_entry: u64,
+        filter_name: Option<&str>,
+        input: &RgbaFrame,
+        frame_num: i32,
+        params: &BTreeMap<String, f64>,
+    ) -> Result<RgbaFrame> {
+        let (info, mem) = loaded;
+        let w = input.width.max(1);
+        let h = input.height.max(1);
+        let mut vm = GuestVm::new(info.arch, info.os, mem, self.limits);
+        link_and_init_all(&mut vm, &info, &self.companions, true)?;
+
+        let (env_ptr, linkage_ptr) = build_avs_env_and_linkage(&mut vm, info.os)?;
+        let src_vi_ptr = alloc_avs_video_info(&mut vm, w, h)?;
+        let src_vf_ptr = alloc_avs_bgra32_frame(&mut vm, w, h, Some(input), false)?;
+        let src_clip_ptr = build_avs_source_clip(&mut vm)?;
+
+        let mut exec = AvsExecState { guest_os: info.os, linkage_ptr, src_vi_ptr, src_vf_ptr, entries: Vec::new(), error_msg: None };
+        let _ = vm.call_guest(avs_entry, &[env_ptr, linkage_ptr], &mut exec)?;
+        if let Some(err) = exec.error_msg.take() {
+            return Err(PluginHostError::Abi(format!("AviSynth+ init error: {err}")));
+        }
+
+        let chosen = match filter_name {
+            Some(target) => exec
+                .entries
+                .iter()
+                .find(|e| e.spec.name.eq_ignore_ascii_case(target.trim()))
+                .cloned()
+                .ok_or_else(|| PluginHostError::Abi(format!("AviSynth+ filter `{target}` not found in plugin")))?,
+            None => exec.entries.first().cloned().ok_or_else(|| PluginHostError::Abi("AviSynth+ plugin registered zero filter functions".into()))?,
+        };
+        if chosen.apply_fn == 0 {
+            return Err(PluginHostError::Abi(format!("AviSynth+ filter `{}` has NULL ApplyFunc", chosen.spec.name)));
+        }
+
+        let args_val_ptr = build_avs_apply_args(&mut vm, &chosen.spec.args, src_clip_ptr, params)?;
+        let apply_sret_ptr = vm.mem.heap_alloc(32, true)?;
+        vm.reset_fuel(self.limits.instruction_budget);
+        let apply_ret = vm.call_guest(chosen.apply_fn, &[apply_sret_ptr, args_val_ptr, chosen.user_data, env_ptr], &mut exec)?;
+        if let Some(err) = exec.error_msg.take() {
+            return Err(PluginHostError::Abi(format!("AviSynth+ ApplyFunc error: {err}")));
+        }
+
+        let sret_clip = vm.mem.read_u64(apply_sret_ptr + 0x08)?;
+        let sret_raw = vm.mem.read_u64(apply_sret_ptr)?;
+        let out_clip_ptr = if sret_clip > 0x1000 {
+            sret_clip
+        } else if sret_raw > 0x1000 {
+            sret_raw
+        } else {
+            apply_ret
+        };
+        if out_clip_ptr <= 0x1000 {
+            return Err(PluginHostError::Abi(format!("AviSynth+ filter `{}` returned NULL IClip*", chosen.spec.name)));
+        }
+
+        let clip_vtbl = vm.mem.read_u64(out_clip_ptr)?;
+        let get_frame_fn = vm.mem.read_u64(clip_vtbl + 0x08)?;
+        if get_frame_fn == 0 {
+            return Err(PluginHostError::Abi(format!("AviSynth+ filter `{}` IClip::GetFrame slot is NULL", chosen.spec.name)));
+        }
+
+        let frame_sret_ptr = vm.mem.heap_alloc(16, true)?;
+        vm.reset_fuel(self.limits.instruction_budget);
+        let gf_ret = if info.os == GuestOs::Windows {
+            vm.call_guest(get_frame_fn, &[out_clip_ptr, frame_sret_ptr, frame_num as u64, env_ptr], &mut exec)?
+        } else {
+            vm.call_guest(get_frame_fn, &[frame_sret_ptr, out_clip_ptr, frame_num as u64, env_ptr], &mut exec)?
+        };
+        if let Some(err) = exec.error_msg.take() {
+            return Err(PluginHostError::Abi(format!("AviSynth+ GetFrame error: {err}")));
+        }
+
+        let sret_vf = vm.mem.read_u64(frame_sret_ptr)?;
+        let out_vf_ptr = if sret_vf > 0x1000 { sret_vf } else { gf_ret };
+        if out_vf_ptr <= 0x1000 {
+            return Err(PluginHostError::Abi("AviSynth+ GetFrame returned NULL VideoFrame*".into()));
+        }
+        decode_avs_bgra32_frame(&vm.mem, out_vf_ptr, w, h)
     }
 }
 
@@ -737,6 +827,405 @@ fn probe_vapoursynth(
         module_category: "VapourSynthR4".into(),
         registered_filters: state.entries.into_iter().map(|e| e.spec).collect(),
         rtti_classes: Vec::new(),
+        companion_libraries,
+    })
+}
+
+#[derive(Clone)]
+struct RegisteredAvsEntry {
+    spec: SynthFilterSpec,
+    apply_fn: u64,
+    user_data: u64,
+}
+
+struct AvsExecState {
+    guest_os: GuestOs,
+    linkage_ptr: u64,
+    src_vi_ptr: u64,
+    src_vf_ptr: u64,
+    entries: Vec<RegisteredAvsEntry>,
+    error_msg: Option<String>,
+}
+
+impl HostCallbackHandler for AvsExecState {
+    fn invoke_host_thunk(&mut self, thunk_id: u32, ctx: &mut ThunkCallCtx<'_>, _vm: &mut GuestVm) -> Result<ThunkOutcome> {
+        match thunk_id {
+            CB_AVS_NOOP_ZERO => Ok(ThunkOutcome::Int(0)),
+            CB_AVS_GET_CPU_FLAGS => Ok(ThunkOutcome::Int(0x3FFF)),
+            CB_AVS_GET_LINKAGE => Ok(ThunkOutcome::Int(self.linkage_ptr)),
+            CB_AVS_CLIP_GET_VERSION => Ok(ThunkOutcome::Int(6)),
+            CB_AVS_CLIP_GET_VIDEO_INFO => Ok(ThunkOutcome::Int(self.src_vi_ptr)),
+            CB_AVS_SAVE_STRING => avs_cb_save_string(ctx),
+            CB_AVS_ADD_FUNCTION => {
+                avs_cb_add_function(ctx, &mut self.entries);
+                Ok(ThunkOutcome::Int(0))
+            }
+            CB_AVS_THROW_ERROR => {
+                let fmt_ptr = ctx.arg(1);
+                let msg = if fmt_ptr > 0x1000 { ctx.mem.read_cstring(fmt_ptr, 256).unwrap_or_default() } else { "AviSynth+ ThrowError".into() };
+                self.error_msg = Some(msg);
+                Ok(ThunkOutcome::Int(0))
+            }
+            CB_AVS_NEW_VIDEO_FRAME => avs_cb_new_video_frame(ctx, self.guest_os),
+            CB_AVS_MAKE_WRITABLE => avs_cb_make_writable(ctx, self.src_vf_ptr),
+            CB_AVS_BIT_BLT => avs_cb_bit_blt(ctx),
+            CB_AVS_CLIP_GET_FRAME => avs_cb_clip_get_frame(ctx, self.guest_os, self.src_vf_ptr),
+            other => Err(PluginHostError::Abi(format!("unknown AviSynth+ host callback {other}"))),
+        }
+    }
+}
+
+fn avs_cb_save_string(ctx: &mut ThunkCallCtx<'_>) -> Result<ThunkOutcome> {
+    let s_ptr = ctx.arg(1);
+    let len_arg = ctx.arg(2) as i32;
+    if s_ptr <= 0x1000 {
+        let empty = ctx.mem.heap_alloc(4, true)?;
+        return Ok(ThunkOutcome::Int(empty));
+    }
+    let bytes = if len_arg >= 0 { ctx.mem.read_vec(s_ptr, (len_arg as usize).min(4096))? } else { ctx.mem.read_cstring(s_ptr, 4096)?.into_bytes() };
+    let dst = ctx.mem.heap_alloc(bytes.len() + 1, true)?;
+    ctx.mem.write_bytes(dst, &bytes)?;
+    Ok(ThunkOutcome::Int(dst))
+}
+
+fn avs_cb_add_function(ctx: &mut ThunkCallCtx<'_>, entries: &mut Vec<RegisteredAvsEntry>) {
+    let name = if ctx.arg(1) > 0x1000 { ctx.mem.read_cstring(ctx.arg(1), 128).unwrap_or_default() } else { String::new() };
+    let args = if ctx.arg(2) > 0x1000 { ctx.mem.read_cstring(ctx.arg(2), 512).unwrap_or_default() } else { "c".into() };
+    let apply_fn = ctx.arg(3);
+    let user_data = ctx.arg(4);
+    if !name.is_empty() && entries.len() < 128 {
+        entries.push(RegisteredAvsEntry { spec: SynthFilterSpec { name, args, return_type: "clip".into() }, apply_fn, user_data });
+    }
+}
+
+fn avs_cb_new_video_frame(ctx: &mut ThunkCallCtx<'_>, guest_os: GuestOs) -> Result<ThunkOutcome> {
+    let sret_ptr = if guest_os == GuestOs::Windows { ctx.arg(1) } else { ctx.arg(0) };
+    let vi_ptr = ctx.arg(2);
+    let fw = if vi_ptr > 0x1000 { ctx.mem.read_i32(vi_ptr)?.clamp(1, 16_384) as u32 } else { 1 };
+    let fh = if vi_ptr > 0x1000 { ctx.mem.read_i32(vi_ptr + 0x04)?.clamp(1, 16_384) as u32 } else { 1 };
+    let vf_ptr = alloc_avs_bgra32_mem(ctx.mem, fw, fh, None, true)?;
+    if sret_ptr > 0x1000 {
+        ctx.mem.write_u64(sret_ptr, vf_ptr)?;
+    }
+    Ok(ThunkOutcome::Int(if sret_ptr > 0x1000 { sret_ptr } else { vf_ptr }))
+}
+
+fn avs_cb_make_writable(ctx: &mut ThunkCallCtx<'_>, src_vf_ptr: u64) -> Result<ThunkOutcome> {
+    let pvf_ptr = ctx.arg(1);
+    if pvf_ptr <= 0x1000 {
+        return Ok(ThunkOutcome::Int(0));
+    }
+    let cur_vf = ctx.mem.read_u64(pvf_ptr)?;
+    if cur_vf <= 0x1000 {
+        return Ok(ThunkOutcome::Int(0));
+    }
+    if cur_vf == src_vf_ptr {
+        let src_vfb = ctx.mem.read_u64(cur_vf + 0x08)?;
+        let src_data = ctx.mem.read_u64(src_vfb)?;
+        let src_offset = ctx.mem.read_u64(cur_vf + 0x10)?;
+        let pitch = ctx.mem.read_i32(cur_vf + 0x18)?.max(4) as usize;
+        let row_size = ctx.mem.read_i32(cur_vf + 0x1C)?.max(4) as usize;
+        let fh = ctx.mem.read_i32(cur_vf + 0x20)?.max(1) as u32;
+        let fw = (row_size / 4).max(1) as u32;
+        let new_vf = alloc_avs_bgra32_mem(ctx.mem, fw, fh, None, true)?;
+        let new_vfb = ctx.mem.read_u64(new_vf + 0x08)?;
+        let new_data = ctx.mem.read_u64(new_vfb)?;
+        let new_pitch = ctx.mem.read_i32(new_vf + 0x18)?.max(4) as usize;
+        for y in 0..fh as usize {
+            let row = ctx.mem.read_vec(src_data + src_offset + (y * pitch) as u64, row_size)?;
+            ctx.mem.write_bytes(new_data + (y * new_pitch) as u64, &row)?;
+        }
+        ctx.mem.write_u64(pvf_ptr, new_vf)?;
+    } else {
+        ctx.mem.write_i32(cur_vf, 1)?;
+    }
+    Ok(ThunkOutcome::Int(1))
+}
+
+fn avs_cb_bit_blt(ctx: &mut ThunkCallCtx<'_>) -> Result<ThunkOutcome> {
+    let dstp = ctx.arg(1);
+    let dst_pitch = ctx.arg(2) as i32 as isize;
+    let srcp = ctx.arg(3);
+    let src_pitch = ctx.arg(4) as i32 as isize;
+    let row_size = (ctx.arg(5) as i32).max(0) as usize;
+    let height = (ctx.arg(6) as i32).clamp(0, 16_384) as usize;
+    if dstp <= 0x1000 || srcp <= 0x1000 || row_size == 0 || height == 0 {
+        return Ok(ThunkOutcome::Int(0));
+    }
+    for y in 0..height {
+        let s_addr = (srcp as isize).wrapping_add((y as isize).saturating_mul(src_pitch)) as u64;
+        let d_addr = (dstp as isize).wrapping_add((y as isize).saturating_mul(dst_pitch)) as u64;
+        let row = ctx.mem.read_vec(s_addr, row_size)?;
+        ctx.mem.write_bytes(d_addr, &row)?;
+    }
+    Ok(ThunkOutcome::Int(0))
+}
+
+fn avs_cb_clip_get_frame(ctx: &mut ThunkCallCtx<'_>, guest_os: GuestOs, src_vf_ptr: u64) -> Result<ThunkOutcome> {
+    let sret_ptr = if guest_os == GuestOs::Windows { ctx.arg(1) } else { ctx.arg(0) };
+    let rc = ctx.mem.read_i32(src_vf_ptr)?;
+    ctx.mem.write_i32(src_vf_ptr, rc.saturating_add(1))?;
+    if sret_ptr > 0x1000 {
+        ctx.mem.write_u64(sret_ptr, src_vf_ptr)?;
+        Ok(ThunkOutcome::Int(sret_ptr))
+    } else {
+        Ok(ThunkOutcome::Int(src_vf_ptr))
+    }
+}
+
+fn build_avs_env_and_linkage(vm: &mut GuestVm, guest_os: GuestOs) -> Result<(u64, u64)> {
+    let noop = vm.register_host_callback(CB_AVS_NOOP_ZERO);
+    let vtbl = vm.mem.heap_alloc(64 * 8, true)?;
+    for slot in 0..64u64 {
+        vm.mem.write_u64(vtbl + slot * 8, noop)?;
+    }
+    // On SysV Itanium C++ ABI, `virtual ~IScriptEnvironment()` occupies 2 slots (D1 + D0), shifting methods by +1.
+    let shift = if guest_os == GuestOs::Windows { 0u64 } else { 1u64 };
+    let bindings: &[(u64, u32)] = &[
+        (1, CB_AVS_GET_CPU_FLAGS),
+        (2, CB_AVS_SAVE_STRING),
+        (5, CB_AVS_THROW_ERROR),
+        (6, CB_AVS_ADD_FUNCTION),
+        (14, CB_AVS_NEW_VIDEO_FRAME),
+        (15, CB_AVS_MAKE_WRITABLE),
+        (16, CB_AVS_BIT_BLT),
+        (27, CB_AVS_GET_LINKAGE),
+        (32, CB_AVS_NEW_VIDEO_FRAME), // AviSynth+ v8 `NewVideoFrameP`
+    ];
+    for &(slot, cb) in bindings {
+        let thunk = vm.register_host_callback(cb);
+        vm.mem.write_u64(vtbl + (slot + shift) * 8, thunk)?;
+    }
+    let env_ptr = vm.mem.heap_alloc(32, true)?;
+    vm.mem.write_u64(env_ptr, vtbl)?;
+
+    let linkage_ptr = vm.mem.heap_alloc(1024, true)?;
+    vm.mem.write_i32(linkage_ptr, 1024)?;
+    for slot in 1..128u64 {
+        vm.mem.write_u64(linkage_ptr + slot * 8, noop)?;
+    }
+    Ok((env_ptr, linkage_ptr))
+}
+
+fn build_avs_source_clip(vm: &mut GuestVm) -> Result<u64> {
+    let noop = vm.register_host_callback(CB_AVS_NOOP_ZERO);
+    let get_ver = vm.register_host_callback(CB_AVS_CLIP_GET_VERSION);
+    let get_frame = vm.register_host_callback(CB_AVS_CLIP_GET_FRAME);
+    let get_vi = vm.register_host_callback(CB_AVS_CLIP_GET_VIDEO_INFO);
+    let vtbl = vm.mem.heap_alloc(16 * 8, true)?;
+    for slot in 0..16u64 {
+        vm.mem.write_u64(vtbl + slot * 8, noop)?;
+    }
+    vm.mem.write_u64(vtbl, get_ver)?;
+    vm.mem.write_u64(vtbl + 0x08, get_frame)?;
+    vm.mem.write_u64(vtbl + 0x20, get_vi)?;
+
+    let clip_ptr = vm.mem.heap_alloc(32, true)?;
+    vm.mem.write_u64(clip_ptr, vtbl)?;
+    vm.mem.write_i32(clip_ptr + 0x08, 4)?; // refcnt > 1 so PClip::~PClip never deletes host source clip
+    Ok(clip_ptr)
+}
+
+fn alloc_avs_video_info(vm: &mut GuestVm, w: u32, h: u32) -> Result<u64> {
+    let vi_ptr = vm.mem.heap_alloc(64, true)?;
+    vm.mem.write_i32(vi_ptr, w as i32)?;
+    vm.mem.write_i32(vi_ptr + 0x04, h as i32)?;
+    vm.mem.write_u32(vi_ptr + 0x08, 30)?;
+    vm.mem.write_u32(vi_ptr + 0x0C, 1)?;
+    vm.mem.write_i32(vi_ptr + 0x10, 1000)?;
+    vm.mem.write_i32(vi_ptr + 0x14, AVS_CS_BGR32)?;
+    Ok(vi_ptr)
+}
+
+fn alloc_avs_bgra32_frame(vm: &mut GuestVm, w: u32, h: u32, input: Option<&RgbaFrame>, writable: bool) -> Result<u64> {
+    alloc_avs_bgra32_mem(&mut vm.mem, w, h, input, writable)
+}
+
+fn alloc_avs_bgra32_mem(mem: &mut PagedMemory, w: u32, h: u32, input: Option<&RgbaFrame>, writable: bool) -> Result<u64> {
+    let row_size = (w as usize).saturating_mul(4);
+    let pitch = (row_size + 31) & !31;
+    let data_size = pitch.saturating_mul(h as usize).max(32);
+    let data_ptr = mem.heap_alloc(data_size, input.is_none())?;
+    if let Some(src) = input {
+        let mut buf = vec![0u8; data_size];
+        let h_usize = h as usize;
+        let w_usize = w as usize;
+        for y in 0..h_usize {
+            // AviSynth CS_BGR32 stores scanlines bottom-up in [B, G, R, A] byte order.
+            let avs_row = h_usize - 1 - y;
+            for x in 0..w_usize {
+                let px = src.pixels.get(y * w_usize + x).copied().unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                let off = avs_row * pitch + x * 4;
+                buf[off] = (px[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                buf[off + 1] = (px[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                buf[off + 2] = (px[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                buf[off + 3] = (px[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+        mem.write_bytes(data_ptr, &buf)?;
+    }
+
+    let vfb_ptr = mem.heap_alloc(32, true)?;
+    mem.write_u64(vfb_ptr, data_ptr)?;
+    mem.write_u64(vfb_ptr + 0x08, data_size as u64)?;
+    mem.write_i32(vfb_ptr + 0x10, 1)?; // sequence_number / 2.6 refcount = 1
+    mem.write_i32(vfb_ptr + 0x14, 1)?; // AviSynth+ refcount = 1
+
+    let vf_ptr = mem.heap_alloc(96, true)?;
+    mem.write_i32(vf_ptr, if writable { 1 } else { 2 })?;
+    mem.write_u64(vf_ptr + 0x08, vfb_ptr)?;
+    mem.write_u64(vf_ptr + 0x10, 0)?; // offset
+    mem.write_i32(vf_ptr + 0x18, pitch as i32)?;
+    mem.write_i32(vf_ptr + 0x1C, row_size as i32)?;
+    mem.write_i32(vf_ptr + 0x20, h as i32)?;
+    Ok(vf_ptr)
+}
+
+fn decode_avs_bgra32_frame(mem: &PagedMemory, vf_ptr: u64, fallback_w: u32, fallback_h: u32) -> Result<RgbaFrame> {
+    let vfb_ptr = mem.read_u64(vf_ptr + 0x08)?;
+    if vfb_ptr <= 0x1000 {
+        return Err(PluginHostError::Abi("AviSynth+ VideoFrame has NULL VideoFrameBuffer*".into()));
+    }
+    let data_ptr = mem.read_u64(vfb_ptr)?;
+    let offset = mem.read_u64(vf_ptr + 0x10)?;
+    let pitch = mem.read_i32(vf_ptr + 0x18)?.max(4) as usize;
+    let row_size = mem.read_i32(vf_ptr + 0x1C)?;
+    let h = mem.read_i32(vf_ptr + 0x20)?.clamp(1, 16_384) as u32;
+    let w = if row_size >= 4 { (row_size as u32 / 4).max(1) } else { fallback_w };
+    let h_usize = h.max(1) as usize;
+    let w_usize = w.max(1) as usize;
+    let raw = mem.read_vec(data_ptr + offset, pitch.saturating_mul(h_usize))?;
+
+    let mut pixels = Vec::with_capacity(w_usize * h_usize);
+    for y in 0..h_usize {
+        let avs_row = h_usize - 1 - y;
+        for x in 0..w_usize {
+            let off = avs_row * pitch + x * 4;
+            let b = raw.get(off).copied().unwrap_or(0);
+            let g = raw.get(off + 1).copied().unwrap_or(0);
+            let r = raw.get(off + 2).copied().unwrap_or(0);
+            let a = raw.get(off + 3).copied().unwrap_or(255);
+            pixels.push([f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, f32::from(a) / 255.0]);
+        }
+    }
+    let _ = fallback_h;
+    RgbaFrame::new(w, h, pixels)
+}
+
+fn build_avs_apply_args(vm: &mut GuestVm, param_spec: &str, src_clip_ptr: u64, params: &BTreeMap<String, f64>) -> Result<u64> {
+    let parsed = parse_avs_param_spec(param_spec);
+    let count = parsed.len().max(1);
+    let arr_ptr = vm.mem.heap_alloc(count * 16, true)?;
+    for (idx, (opt_name, ty)) in parsed.iter().enumerate() {
+        let slot = arr_ptr + (idx * 16) as u64;
+        if idx == 0 || *ty == b'c' {
+            vm.mem.write_i16(slot, i16::from(b'c'))?;
+            vm.mem.write_u64(slot + 0x08, src_clip_ptr)?;
+            continue;
+        }
+        let val = opt_name.as_deref().and_then(|n| params.get(n).copied().or_else(|| params.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, &v)| v)));
+        match (*ty, val) {
+            (b'f', Some(v)) => {
+                vm.mem.write_i16(slot, i16::from(b'f'))?;
+                vm.mem.write_u32(slot + 0x08, (v as f32).to_bits())?;
+            }
+            (b'i', Some(v)) => {
+                vm.mem.write_i16(slot, i16::from(b'i'))?;
+                vm.mem.write_i32(slot + 0x08, v.round() as i32)?;
+            }
+            (b'b', Some(v)) => {
+                vm.mem.write_i16(slot, i16::from(b'b'))?;
+                vm.mem.write_u8(slot + 0x08, u8::from(v != 0.0))?;
+            }
+            _ => {
+                vm.mem.write_i16(slot, i16::from(b'v'))?;
+            }
+        }
+    }
+    if parsed.is_empty() {
+        vm.mem.write_i16(arr_ptr, i16::from(b'c'))?;
+        vm.mem.write_u64(arr_ptr + 0x08, src_clip_ptr)?;
+    }
+
+    let root_ptr = vm.mem.heap_alloc(16, true)?;
+    vm.mem.write_i16(root_ptr, i16::from(b'a'))?;
+    vm.mem.write_i16(root_ptr + 0x02, count as i16)?;
+    vm.mem.write_u64(root_ptr + 0x08, arr_ptr)?;
+    Ok(root_ptr)
+}
+
+fn parse_avs_param_spec(spec: &str) -> Vec<(Option<String>, u8)> {
+    let bytes = spec.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut pending_name: Option<String> = None;
+    while i < bytes.len() && out.len() < 64 {
+        match bytes[i] {
+            b'[' => {
+                if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b']') {
+                    pending_name = std::str::from_utf8(&bytes[i + 1..i + 1 + rel_end]).ok().map(str::to_string);
+                    i += rel_end + 2;
+                } else {
+                    break;
+                }
+            }
+            b'+' | b'*' | b'.' | b' ' => {
+                i += 1;
+            }
+            ty if ty.is_ascii_alphabetic() => {
+                out.push((pending_name.take(), ty.to_ascii_lowercase()));
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn probe_avisynth(
+    info: &super::LoadedImageInfo,
+    avs_entry: u64,
+    mem: PagedMemory,
+    bytes: &[u8],
+    companions: &[CompanionLibrary],
+    file_hint: Option<&str>,
+    limits: Limits,
+) -> Result<VideoExtDllSummary> {
+    let stem = stem_from_hint(file_hint, "AviSynthPlugin");
+    let companion_libraries: Vec<String> = companions.iter().map(|c| c.name.clone()).collect();
+    let rtti_classes = scan_movavi_or_cpp_rtti(bytes);
+
+    let mut vm = GuestVm::new(info.arch, info.os, mem, limits);
+    let mut desc = format!("AviSynth+ 64-bit C++ filter plugin ({stem})");
+    let mut filters = Vec::new();
+    if link_and_init_all(&mut vm, info, companions, true).is_ok()
+        && let Ok((env_ptr, linkage_ptr)) = build_avs_env_and_linkage(&mut vm, info.os)
+    {
+        let mut exec = AvsExecState { guest_os: info.os, linkage_ptr, src_vi_ptr: 0, src_vf_ptr: 0, entries: Vec::new(), error_msg: None };
+        if let Ok(ret_ptr) = vm.call_guest(avs_entry, &[env_ptr, linkage_ptr], &mut exec) {
+            if ret_ptr > 0x1000
+                && let Ok(s) = vm.mem.read_cstring(ret_ptr, 256)
+                && !s.trim().is_empty()
+            {
+                desc = s;
+            }
+            filters = exec.entries.into_iter().map(|e| e.spec).collect();
+        }
+    }
+
+    Ok(VideoExtDllSummary {
+        plugin_format: PluginFormat::VapourSynth,
+        binary_format: info.format,
+        arch: info.arch,
+        guest_os: info.os,
+        identifier: format!("avs.{stem}"),
+        plugin_namespace: stem.to_ascii_lowercase(),
+        description: desc,
+        module_category: "AviSynthPlus".into(),
+        registered_filters: filters,
+        rtti_classes,
         companion_libraries,
     })
 }
