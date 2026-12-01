@@ -1,6 +1,44 @@
 use super::{FilmcraftApp, Tick, Tokens, crash, header, i18n, panels, state, updates_ui, widgets};
 
 impl FilmcraftApp {
+    /// Applies iPad (`44pt` Apple HIG) / Galaxy Tab (`48dp` Material 3) touch metrics when Tablet
+    /// Touch Mode is active, and dispatches **2-finger tap Undo** / **3-finger tap Redo** gestures.
+    pub(crate) fn tick_tablet_gestures(&mut self, ctx: &egui::Context) {
+        self.tablet_gestures.set_mode_pref(self.ui.movavi.tablet_mode);
+        let actions = ctx.input(|i| self.tablet_gestures.ingest_egui_events(&i.events, i.time));
+        let want_touch = self.tablet_gestures.is_touch_mode_active();
+        if want_touch != self.tablet_touch_applied {
+            if want_touch {
+                crate::tablet_host::apply_touch_style(ctx, self.tablet_gestures.form_factor(), true);
+            } else {
+                crate::theme::apply_visuals(ctx, &self.tokens);
+            }
+            self.tablet_touch_applied = want_touch;
+        }
+        for act in actions {
+            match act {
+                crate::tablet_host::TabletGestureAction::Undo => {
+                    let _ = self.session.execute("edit.undo", serde_json::json!({}));
+                }
+                crate::tablet_host::TabletGestureAction::Redo => {
+                    let _ = self.session.execute("edit.redo", serde_json::json!({}));
+                }
+                crate::tablet_host::TabletGestureAction::PinchZoom { factor, .. } => {
+                    if (factor - 1.0).abs() > 0.01 {
+                        let next_pps = (self.ui.timeline.target_pps * f64::from(factor)).clamp(2.0, 2000.0);
+                        self.ui.timeline.pps = next_pps;
+                        self.ui.timeline.target_pps = next_pps;
+                    }
+                }
+                crate::tablet_host::TabletGestureAction::TwoFingerPan { delta } => {
+                    let next_scroll = (self.ui.timeline.target_scroll - f64::from(delta.x) / self.ui.timeline.pps.max(1.0)).max(0.0);
+                    self.ui.timeline.scroll = next_scroll;
+                    self.ui.timeline.target_scroll = next_scroll;
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- frame
 
     /// Settings ▸ Media ▸ Automatically refresh growing files: every *Refresh growing files every*
@@ -44,6 +82,7 @@ impl FilmcraftApp {
             crash::injected_fault("injected UI fault");
         }
         let ctx = ui.ctx().clone();
+        self.tick_tablet_gestures(&ctx);
         // Text to Speech panel selection and its repaint cadence are presentation state; they do
         // not poll a background queue.
         panels::tts::follow_selection(self);

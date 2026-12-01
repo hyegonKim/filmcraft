@@ -596,19 +596,35 @@ impl AePrmHost {
         Self::from_bytes_with_companions(bytes, Vec::new(), file_hint, limits)
     }
 
-    pub fn from_bytes_with_companions(bytes: Vec<u8>, mut companions: Vec<CompanionLibrary>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
-        if bytes.len() > limits.max_binary_bytes {
-            return Err(PluginHostError::Limit(format!("binary size {} exceeds limit", bytes.len())));
-        }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_path(path: &std::path::Path, limits: Limits) -> Result<Self> {
+        let hint = path.to_string_lossy().into_owned();
+        Self::from_bytes_with_companions(Vec::new(), Vec::new(), Some(&hint), limits)
+    }
+
+    pub fn to_portable_bundle_bytes(&self, fallback_name: &str) -> Vec<u8> {
+        super::bundle::pack_portable_plugin_bundle(fallback_name, &self.binary, &self.companions, &[])
+    }
+
+    pub fn from_bytes_with_companions(bytes: Vec<u8>, companions: Vec<CompanionLibrary>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
+        let pkg = super::bundle::prepare_plugin_input(bytes, companions, file_hint, limits.max_binary_bytes)?;
+        let bytes = pkg.primary_bytes;
+        let mut companions = pkg.companions;
         let mut mem = PagedMemory::new(limits.max_memory_bytes);
-        let (info, rsrc_blobs) = load_any_image(&bytes, &mut mem)?;
+        let (info, mut rsrc_blobs) = load_any_image(&bytes, &mut mem)?;
+        for extra in &pkg.extra_rsrc_blobs {
+            rsrc_blobs.push(extra.as_slice());
+        }
         if companions.is_empty()
             && let Some(hint) = file_hint
         {
             companions = discover_companions_from_path(std::path::Path::new(hint), &info.imports, limits.max_binary_bytes);
         }
         let pipl = pipl::parse_pipl_from_blobs(&rsrc_blobs, &bytes);
-        let fmt = file_hint.and_then(PluginFormat::from_extension).or(pipl.format_hint).unwrap_or(PluginFormat::AfterEffectsAex);
+        let fmt = PluginFormat::from_extension(&pkg.primary_name)
+            .or_else(|| file_hint.and_then(PluginFormat::from_extension))
+            .or(pipl.format_hint)
+            .unwrap_or(PluginFormat::AfterEffectsAex);
         let (ep_name, ep_addr) = resolve_plugin_entrypoint(&info, &pipl, fmt)?;
         let is_legacy_premiere_xfilter = ep_name == "xFilter";
         let descriptor = PluginDescriptor {

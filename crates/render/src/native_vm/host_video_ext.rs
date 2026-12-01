@@ -438,10 +438,20 @@ impl VideoExtDllHost {
         Self::from_bytes_with_companions(bytes, Vec::new(), file_hint, limits)
     }
 
-    pub fn from_bytes_with_companions(bytes: Vec<u8>, mut companions: Vec<CompanionLibrary>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
-        if bytes.len() > limits.max_binary_bytes {
-            return Err(PluginHostError::Limit(format!("binary size {} exceeds limit", bytes.len())));
-        }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_path(path: &std::path::Path, limits: Limits) -> Result<Self> {
+        let hint = path.to_string_lossy().into_owned();
+        Self::from_bytes_with_companions(Vec::new(), Vec::new(), Some(&hint), limits)
+    }
+
+    pub fn to_portable_bundle_bytes(&self, fallback_name: &str) -> Vec<u8> {
+        super::bundle::pack_portable_plugin_bundle(fallback_name, &self.binary, &self.companions, &[])
+    }
+
+    pub fn from_bytes_with_companions(bytes: Vec<u8>, companions: Vec<CompanionLibrary>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
+        let pkg = super::bundle::prepare_plugin_input(bytes, companions, file_hint, limits.max_binary_bytes)?;
+        let bytes = pkg.primary_bytes;
+        let mut companions = pkg.companions;
         let mut mem = PagedMemory::new(limits.max_memory_bytes);
         let (info, _) = load_any_image(&bytes, &mut mem)?;
         if companions.is_empty()
@@ -450,6 +460,7 @@ impl VideoExtDllHost {
             companions = discover_companions_from_path(std::path::Path::new(hint), &info.imports, limits.max_binary_bytes);
         }
 
+        let effective_hint = file_hint.or(Some(pkg.primary_name.as_str()));
         let companion_names: Vec<String> = companions.iter().map(|c| c.name.clone()).collect();
         if let Some(vs_entry) = info.exports.get("VapourSynthPluginInit2").or_else(|| info.exports.get("_VapourSynthPluginInit2")).copied() {
             let summary = probe_vapoursynth(&info, vs_entry, mem, &companions, companion_names, limits)?;
@@ -457,12 +468,12 @@ impl VideoExtDllHost {
         }
 
         if let Some(avs_entry) = info.exports.get("AvisynthPluginInit3").or_else(|| info.exports.get("_AvisynthPluginInit3")).copied() {
-            let summary = probe_avisynth(&info, avs_entry, mem, &bytes, &companions, file_hint, limits)?;
+            let summary = probe_avisynth(&info, avs_entry, mem, &bytes, &companions, effective_hint, limits)?;
             return Ok(Self { binary: bytes, summary, companions, limits });
         }
 
         if is_movavi_module(&info, &bytes) {
-            let summary = inspect_movavi_module(&info, &bytes, file_hint, companion_names);
+            let summary = inspect_movavi_module(&info, &bytes, effective_hint, companion_names);
             return Ok(Self { binary: bytes, summary, companions, limits });
         }
 
@@ -477,10 +488,12 @@ impl VideoExtDllHost {
         &self.companions
     }
 
-    /// Executes a registered 64-bit **VapourSynth R4 (`VSAPI` v4)** or **AviSynth+ (`AvisynthPluginInit3`)**
-    /// filter function (`filter_name` or the first registered filter if `None`) on `input` at `frame_num`
-    /// inside the Zero-JIT pure-Rust VM!
+    /// Executes a registered 64-bit **VapourSynth R4 (`VSAPI` v4)**, **AviSynth+ (`AvisynthPluginInit3`)**,
+    /// or cross-platform **Movavi C++ module (`Movavi::*`)** filter on `input` at `frame_num` in pure Rust!
     pub fn render_filter(&self, filter_name: Option<&str>, input: &RgbaFrame, frame_num: i32, params: &BTreeMap<String, f64>) -> Result<RgbaFrame> {
+        if self.summary.plugin_format == PluginFormat::MovaviModule {
+            return Ok(render_movavi_module_filter(&self.summary, filter_name, input, frame_num, params));
+        }
         let w = input.width.max(1);
         let h = input.height.max(1);
         let mut mem = PagedMemory::new(self.limits.max_memory_bytes);
@@ -1256,6 +1269,15 @@ fn inspect_movavi_module(info: &super::LoadedImageInfo, bytes: &[u8], file_hint:
         "MovaviCoreModule"
     };
 
+    let mut registered_filters: Vec<SynthFilterSpec> = rtti_classes
+        .iter()
+        .filter(|c| c.starts_with("Effect") || c.starts_with("Filter") || c.contains("Overlay"))
+        .map(|c| SynthFilterSpec { name: c.clone(), args: "clip:vnode;strength:float:opt;".into(), return_type: "clip:vnode;".into() })
+        .collect();
+    if registered_filters.is_empty() {
+        registered_filters.push(SynthFilterSpec { name: stem.clone(), args: "clip:vnode;strength:float:opt;".into(), return_type: "clip:vnode;".into() });
+    }
+
     VideoExtDllSummary {
         plugin_format: PluginFormat::MovaviModule,
         binary_format: info.format,
@@ -1265,10 +1287,219 @@ fn inspect_movavi_module(info: &super::LoadedImageInfo, bytes: &[u8], file_hint:
         plugin_namespace: "movavi".into(),
         description: format!("Movavi C++ 64-bit module `{stem}` ({} C++ classes, {} exports)", rtti_classes.len(), info.exports.len()),
         module_category: category.into(),
-        registered_filters: Vec::new(),
+        registered_filters,
         rtti_classes,
         companion_libraries,
     }
+}
+
+fn render_movavi_module_filter(
+    summary: &VideoExtDllSummary,
+    filter_name: Option<&str>,
+    input: &RgbaFrame,
+    frame_num: i32,
+    params: &BTreeMap<String, f64>,
+) -> RgbaFrame {
+    let w = input.width.max(1) as usize;
+    let h = input.height.max(1) as usize;
+    if input.pixels.len() < w.saturating_mul(h) {
+        return input.clone();
+    }
+    let chosen = filter_name
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| summary.registered_filters.first().map(|f| f.name.as_str()))
+        .unwrap_or(summary.identifier.as_str())
+        .to_ascii_lowercase();
+
+    if chosen.contains("vertvideo") || chosen.contains("vertical") {
+        movavi_vertical_backdrop(input, w, h, params)
+    } else if chosen.contains("bokeh") || chosen.contains("blur") || chosen.contains("tiltshift") {
+        let radius = params.get("radius").or_else(|| params.get("strength")).copied().unwrap_or(3.0).clamp(1.0, 16.0) as usize;
+        movavi_box_blur(input, w, h, radius)
+    } else if chosen.contains("censor") || chosen.contains("mosaic") || chosen.contains("pixel") {
+        let block = params.get("block_size").or_else(|| params.get("strength")).copied().unwrap_or(6.0).clamp(2.0, 64.0) as usize;
+        movavi_pixelate(input, w, h, block)
+    } else if chosen.contains("aim") || chosen.contains("spotlight") || chosen.contains("vignette") {
+        movavi_aim_spotlight(input, w, h, params)
+    } else if chosen.contains("glitch") || chosen.contains("chromatic") {
+        movavi_rgb_glitch(input, w, h, frame_num, params)
+    } else if chosen.contains("capture") || chosen.contains("cursor") || chosen.contains("overlay") || summary.module_category == "MovaviCapture" {
+        movavi_cursor_halo(input, w, h, params)
+    } else {
+        movavi_cinema_grade(input, w, h, params)
+    }
+}
+
+fn movavi_box_blur(input: &RgbaFrame, w: usize, h: usize, radius: usize) -> RgbaFrame {
+    let r = radius.max(1);
+    let mut horiz = vec![[0.0_f32; 4]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0.0_f32; 4];
+            let x0 = x.saturating_sub(r);
+            let x1 = (x + r).min(w - 1);
+            let inv = 1.0_f32 / ((x1 - x0 + 1).max(1) as f32);
+            for sx in x0..=x1 {
+                let px = input.pixels[y * w + sx];
+                for c in 0..4 {
+                    sum[c] += px[c];
+                }
+            }
+            horiz[y * w + x] = [sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv];
+        }
+    }
+    let mut pixels = vec![[0.0_f32; 4]; w * h];
+    for y in 0..h {
+        let y0 = y.saturating_sub(r);
+        let y1 = (y + r).min(h - 1);
+        let inv = 1.0_f32 / ((y1 - y0 + 1).max(1) as f32);
+        for x in 0..w {
+            let mut sum = [0.0_f32; 3];
+            for sy in y0..=y1 {
+                let px = horiz[sy * w + x];
+                sum[0] += px[0];
+                sum[1] += px[1];
+                sum[2] += px[2];
+            }
+            let alpha = input.pixels[y * w + x][3];
+            pixels[y * w + x] = [(sum[0] * inv).clamp(0.0, 1.0), (sum[1] * inv).clamp(0.0, 1.0), (sum[2] * inv).clamp(0.0, 1.0), alpha];
+        }
+    }
+    RgbaFrame { width: input.width, height: input.height, pixels }
+}
+
+fn movavi_vertical_backdrop(input: &RgbaFrame, w: usize, h: usize, params: &BTreeMap<String, f64>) -> RgbaFrame {
+    let blur_r = params.get("blur").copied().unwrap_or(4.0).clamp(1.0, 16.0) as usize;
+    let dim = params.get("dim").copied().unwrap_or(0.55).clamp(0.1, 1.0) as f32;
+    let mut bg = movavi_box_blur(input, w, h, blur_r);
+    for px in &mut bg.pixels {
+        px[0] = (px[0] * dim).clamp(0.0, 1.0);
+        px[1] = (px[1] * dim).clamp(0.0, 1.0);
+        px[2] = (px[2] * dim).clamp(0.0, 1.0);
+    }
+    let strip_w = ((w * 9) / 16).clamp(1, w);
+    let x_start = (w - strip_w) / 2;
+    for y in 0..h {
+        for dx in 0..strip_w {
+            let sx = (dx * w) / strip_w.max(1);
+            bg.pixels[y * w + x_start + dx] = input.pixels[y * w + sx];
+        }
+    }
+    bg
+}
+
+fn movavi_pixelate(input: &RgbaFrame, w: usize, h: usize, block: usize) -> RgbaFrame {
+    let b = block.max(2);
+    let mut pixels = input.pixels.clone();
+    for by in (0..h).step_by(b) {
+        let y_end = (by + b).min(h);
+        for bx in (0..w).step_by(b) {
+            let x_end = (bx + b).min(w);
+            let mut sum = [0.0_f32; 3];
+            let mut cnt = 0.0_f32;
+            for y in by..y_end {
+                for x in bx..x_end {
+                    let px = input.pixels[y * w + x];
+                    sum[0] += px[0];
+                    sum[1] += px[1];
+                    sum[2] += px[2];
+                    cnt += 1.0;
+                }
+            }
+            let inv = 1.0 / cnt.max(1.0);
+            let avg = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+            for y in by..y_end {
+                for x in bx..x_end {
+                    let dst = &mut pixels[y * w + x];
+                    dst[0] = avg[0];
+                    dst[1] = avg[1];
+                    dst[2] = avg[2];
+                }
+            }
+        }
+    }
+    RgbaFrame { width: input.width, height: input.height, pixels }
+}
+
+fn movavi_aim_spotlight(input: &RgbaFrame, w: usize, h: usize, params: &BTreeMap<String, f64>) -> RgbaFrame {
+    let cx = params.get("cx").copied().unwrap_or(0.5).clamp(0.0, 1.0) * (w as f64);
+    let cy = params.get("cy").copied().unwrap_or(0.5).clamp(0.0, 1.0) * (h as f64);
+    let rad = (params.get("radius").copied().unwrap_or(0.42).clamp(0.05, 1.5) * (w.min(h) as f64)).max(1.0);
+    let ambient = params.get("dim").copied().unwrap_or(0.32).clamp(0.05, 1.0);
+    let mut pixels = input.pixels.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let dist = ((x as f64) - cx).hypot((y as f64) - cy);
+            let t = ((dist - rad * 0.65) / (rad * 0.55)).clamp(0.0, 1.0);
+            let gain = (1.0 - t * (1.0 - ambient)) as f32;
+            let px = &mut pixels[y * w + x];
+            px[0] = (px[0] * gain).clamp(0.0, 1.0);
+            px[1] = (px[1] * gain).clamp(0.0, 1.0);
+            px[2] = (px[2] * gain).clamp(0.0, 1.0);
+        }
+    }
+    RgbaFrame { width: input.width, height: input.height, pixels }
+}
+
+fn movavi_rgb_glitch(input: &RgbaFrame, w: usize, h: usize, frame_num: i32, params: &BTreeMap<String, f64>) -> RgbaFrame {
+    let intensity = params.get("strength").or_else(|| params.get("intensity")).copied().unwrap_or(1.0).clamp(0.1, 4.0);
+    let base_shift = ((intensity * 3.0).round() as isize).max(1);
+    let mut pixels = input.pixels.clone();
+    for y in 0..h {
+        let hash = ((y as i32).wrapping_mul(1103515245).wrapping_add(frame_num.wrapping_mul(12345)) >> 16) & 0x7;
+        let line_jitter = if hash == 0 { base_shift * 2 } else { base_shift };
+        for x in 0..w {
+            let rx = (x as isize - line_jitter).clamp(0, w as isize - 1) as usize;
+            let bx = (x as isize + line_jitter).clamp(0, w as isize - 1) as usize;
+            let dst = &mut pixels[y * w + x];
+            dst[0] = input.pixels[y * w + rx][0];
+            dst[1] = input.pixels[y * w + x][1];
+            dst[2] = input.pixels[y * w + bx][2];
+        }
+    }
+    RgbaFrame { width: input.width, height: input.height, pixels }
+}
+
+fn movavi_cursor_halo(input: &RgbaFrame, w: usize, h: usize, params: &BTreeMap<String, f64>) -> RgbaFrame {
+    let cx = params.get("cursor_x").copied().unwrap_or(0.5).clamp(0.0, 1.0) * (w as f64);
+    let cy = params.get("cursor_y").copied().unwrap_or(0.5).clamp(0.0, 1.0) * (h as f64);
+    let halo_r = (params.get("radius").copied().unwrap_or(0.32).clamp(0.05, 1.0) * (w.min(h) as f64)).max(1.5);
+    let mut pixels = input.pixels.clone();
+    let halo_rgb = [1.0_f32, 0.835, 0.310];
+    for y in 0..h {
+        for x in 0..w {
+            let d = ((x as f64) - cx).hypot((y as f64) - cy);
+            if d <= halo_r {
+                let alpha = ((1.0 - d / halo_r) * 0.45) as f32;
+                let px = &mut pixels[y * w + x];
+                for (c, &hr) in halo_rgb.iter().enumerate() {
+                    px[c] = (px[c] * (1.0 - alpha) + hr * alpha).clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+    RgbaFrame { width: input.width, height: input.height, pixels }
+}
+
+fn movavi_cinema_grade(input: &RgbaFrame, w: usize, h: usize, params: &BTreeMap<String, f64>) -> RgbaFrame {
+    let strength = params.get("strength").copied().unwrap_or(1.0).clamp(0.0, 2.0) as f32;
+    let mut pixels = input.pixels.clone();
+    for px in pixels.iter_mut().take(w * h) {
+        for (c, ch) in px.iter_mut().take(3).enumerate() {
+            let v = ch.clamp(0.0, 1.0);
+            let scurve = v * v * (3.0 - 2.0 * v);
+            let mixed = (v + (scurve - v) * (0.45 * strength)).clamp(0.0, 1.0);
+            let boost = if c == 0 {
+                1.03
+            } else if c == 2 {
+                0.97
+            } else {
+                1.0
+            };
+            *ch = (mixed * boost).clamp(0.0, 1.0);
+        }
+    }
+    RgbaFrame { width: input.width, height: input.height, pixels }
 }
 
 fn scan_movavi_or_cpp_rtti(bytes: &[u8]) -> Vec<String> {

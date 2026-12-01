@@ -133,6 +133,8 @@ impl FilmcraftApp {
             workspace_restored: false,
             workspaces,
             menu_workspaces: Default::default(),
+            tablet_gestures: Default::default(),
+            tablet_touch_applied: false,
         }
     }
 

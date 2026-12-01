@@ -88,6 +88,8 @@ pub struct MovaviUi {
     pub capture_step_badge: u32,
     /// Screen Capture Overlays: keystroke HUD label (e.g. `"Ctrl+Shift+S"`).
     pub capture_keystroke: String,
+    /// Cross-platform Mac / iPad (`iPadOS`) / Galaxy Tab (`Android`) touch density preference.
+    pub tablet_mode: crate::tablet_host::TabletModePref,
 }
 
 impl Default for MovaviUi {
@@ -116,6 +118,7 @@ impl Default for MovaviUi {
             capture_show_arrow: false,
             capture_step_badge: 0,
             capture_keystroke: String::new(),
+            tablet_mode: crate::tablet_host::TabletModePref::Auto,
         }
     }
 }
@@ -207,11 +210,12 @@ pub fn menu_checked(app: &FilmcraftApp, id: &str) -> Option<bool> {
         "movavi.quick.fastTrackToggle" => Some(app.ui.movavi.fasttrack_proxy_enabled),
         "movavi.quick.superSpeedTrim" => Some(app.ui.movavi.superspeed_trim_enabled),
         "effects.favorites.toggleFilter" => Some(app.ui.movavi.favorites_only),
+        "tablet.toggleTouchMode" => Some(app.ui.movavi.tablet_mode == crate::tablet_host::TabletModePref::TabletTouch),
         _ => None,
     }
 }
 
-/// Routes UI-level Movavi commands (`movavi.quick.*`, `effects.favorites.*`, `movavi.aspectMismatch.*`).
+/// Routes UI-level Movavi & Tablet commands (`movavi.quick.*`, `effects.favorites.*`, `tablet.*`).
 pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     match id {
         "effects.favorites.toggleFilter" => Some(Ok(toggle_favorites_filter(app, params))),
@@ -226,7 +230,62 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
         "movavi.quick.detectBeats" => Some(run_quick_detect_beats(app, params)),
         "movavi.quick.superSpeedTrim" => Some(Ok(toggle_superspeed(app, params))),
         "movavi.quick.fastTrackToggle" => Some(run_quick_fasttrack(app, params)),
+        "tablet.toggleTouchMode" => Some(Ok(toggle_tablet_mode_cmd(app, params))),
         _ => None,
+    }
+}
+
+fn toggle_tablet_mode_cmd(app: &mut FilmcraftApp, params: &Value) -> Value {
+    use crate::tablet_host::TabletModePref;
+    let next = match params.get("mode").and_then(Value::as_str) {
+        Some("auto") => TabletModePref::Auto,
+        Some("desktop") => TabletModePref::Desktop,
+        Some("tablet" | "touch") => TabletModePref::TabletTouch,
+        _ => {
+            if app.ui.movavi.tablet_mode == TabletModePref::TabletTouch {
+                TabletModePref::Auto
+            } else {
+                TabletModePref::TabletTouch
+            }
+        }
+    };
+    app.ui.movavi.tablet_mode = next;
+    app.tablet_gestures.set_mode_pref(next);
+    json!({
+        "tabletMode": next,
+        "formFactor": app.tablet_gestures.form_factor(),
+        "touchActive": app.tablet_gestures.is_touch_mode_active(),
+    })
+}
+
+/// Ingests an in-memory file buffer delivered by iPadOS `UIDocumentPickerViewController` / AirDrop
+/// or Samsung Galaxy Tab Android SAF (`content://`) without requiring host filesystem paths!
+pub fn ingest_mobile_bytes(app: &mut FilmcraftApp, file_name: &str, bytes: &[u8]) -> Result<Value, String> {
+    use crate::tablet_host::{MobileDroppedPayloadKind, classify_mobile_payload};
+    let b64 = filmcraft_engine::project::encode_base64(bytes);
+    match classify_mobile_payload(file_name, bytes) {
+        MobileDroppedPayloadKind::MovaviEffectsPack => app.session.execute("movavi.importPack", json!({ "base64": b64 })).map_err(|e| e.to_string()),
+        MobileDroppedPayloadKind::PortablePluginPackage => {
+            let lower = file_name.to_ascii_lowercase();
+            if lower.ends_with(".dctl") {
+                let code = std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 DCTL: {e}"))?;
+                app.session.execute("plugins.importDctl", json!({ "code": code, "name": file_name })).map_err(|e| e.to_string())
+            } else {
+                app.session.execute("plugins.importNativeBinary", json!({ "data": b64, "name": file_name, "embed": true })).map_err(|e| e.to_string())
+            }
+        }
+        MobileDroppedPayloadKind::FilmCraftProject => {
+            let text = std::str::from_utf8(bytes).map_err(|e| format!("expected UTF-8 project XML/JSON `{file_name}`: {e}"))?;
+            if file_name.to_ascii_lowercase().ends_with(".fcproj") {
+                let proj: filmcraft_engine::project::Project = serde_json::from_str(text).map_err(|e| e.to_string())?;
+                app.session.project = std::sync::Arc::new(proj);
+                app.session.fix_state();
+                Ok(json!({ "opened": file_name, "kind": "fcproj" }))
+            } else {
+                app.session.execute("movavi.importProject", json!({ "data": text })).map_err(|e| e.to_string())
+            }
+        }
+        other => Err(format!("mobile byte-stream kind `{other:?}` for `{file_name}` requires media pool staging")),
     }
 }
 
@@ -771,5 +830,65 @@ mod tests {
         }
         apply_capture_overlays_to_selected_clip(&mut app).expect("apply capture_overlays onto V1 clip");
         assert!(app.session.active_sequence().unwrap().video_tracks[0].items[0].effects.iter().any(|e| e.effect == "capture_overlays"));
+
+        // Tablet Touch Mode + 2-finger Undo / 3-finger Redo on iPad & Galaxy Tab
+        let tmode = route(&mut app, "tablet.toggleTouchMode", &json!({ "mode": "tablet" })).unwrap().unwrap();
+        assert_eq!(tmode["touchActive"], json!(true));
+        let clip_id = app.session.active_sequence().unwrap().video_tracks[0].items[0].id.0;
+        app.session.execute("effects.apply", json!({ "clips": [clip_id], "effect": "gaussian_blur" })).unwrap();
+        let count_before = app.session.active_sequence().unwrap().video_tracks[0].items[0].effects.len();
+
+        let mk_touch = |id: u64, phase: egui::TouchPhase, x: f32, y: f32| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos: egui::pos2(x, y),
+            force: Some(0.5),
+        };
+        // 2-finger quick tap -> Undo `gaussian_blur`!
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                time: Some(1.0),
+                events: vec![mk_touch(1, egui::TouchPhase::Start, 100.0, 100.0), mk_touch(2, egui::TouchPhase::Start, 160.0, 100.0)],
+                ..Default::default()
+            },
+            |ui| app.tick_tablet_gestures(ui.ctx()),
+        );
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                time: Some(1.12),
+                events: vec![mk_touch(1, egui::TouchPhase::End, 101.0, 101.0), mk_touch(2, egui::TouchPhase::End, 160.0, 101.0)],
+                ..Default::default()
+            },
+            |ui| app.tick_tablet_gestures(ui.ctx()),
+        );
+        assert_eq!(app.session.active_sequence().unwrap().video_tracks[0].items[0].effects.len(), count_before - 1);
+
+        // 3-finger quick tap -> Redo `gaussian_blur`!
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                time: Some(2.0),
+                events: vec![
+                    mk_touch(3, egui::TouchPhase::Start, 100.0, 100.0),
+                    mk_touch(4, egui::TouchPhase::Start, 150.0, 100.0),
+                    mk_touch(5, egui::TouchPhase::Start, 200.0, 100.0),
+                ],
+                ..Default::default()
+            },
+            |ui| app.tick_tablet_gestures(ui.ctx()),
+        );
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                time: Some(2.14),
+                events: vec![
+                    mk_touch(3, egui::TouchPhase::End, 100.0, 101.0),
+                    mk_touch(4, egui::TouchPhase::End, 150.0, 101.0),
+                    mk_touch(5, egui::TouchPhase::End, 200.0, 101.0),
+                ],
+                ..Default::default()
+            },
+            |ui| app.tick_tablet_gestures(ui.ctx()),
+        );
+        assert_eq!(app.session.active_sequence().unwrap().video_tracks[0].items[0].effects.len(), count_before);
     }
 }

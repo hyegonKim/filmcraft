@@ -7,6 +7,7 @@
 #![allow(clippy::cognitive_complexity, dead_code)]
 
 pub mod aarch64;
+pub mod bundle;
 pub mod crt;
 pub mod elf;
 pub mod host_8bf;
@@ -29,13 +30,23 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use bundle::load_plugin_package_from_path;
+pub use bundle::{
+    PreparedPluginPackage, extract_apple_rsrc_fork_items, is_supported_executable, is_zip_archive, pack_portable_plugin_bundle, prepare_plugin_input,
+};
+
 pub use host_8bf::{Filter8bfHost, ImageBuffer8bf, PixelDepth8bf};
 pub use host_8bi::Format8biHost;
 pub use host_ae_prm::{AeParamKind, AeParamSpec, AePrmHost, RgbaFrame};
 pub use host_aip::{AipBezierSegment, AipHost, AipRegistrationProbe, AipSubpath};
 pub use host_audio::{AudioDllHost, AudioDllSummary};
 pub use host_doc_cad::{DocCadDllHost, DocCadDllSummary};
-pub use host_frei0r::{Frei0rHost, Frei0rParamSpec, Frei0rPluginSummary};
+pub use host_frei0r::{
+    F0R_COLOR_MODEL_BGRA8888, F0R_COLOR_MODEL_PACKED32, F0R_COLOR_MODEL_RGBA8888, F0R_PARAM_BOOL, F0R_PARAM_COLOR, F0R_PARAM_DOUBLE, F0R_PARAM_POSITION,
+    F0R_PARAM_STRING, F0R_PLUGIN_TYPE_FILTER, F0R_PLUGIN_TYPE_MIXER2, F0R_PLUGIN_TYPE_MIXER3, F0R_PLUGIN_TYPE_SOURCE, Frei0rHost, Frei0rParamSpec,
+    Frei0rPluginSummary,
+};
 pub use host_ofx::{OfxHostRuntime, OfxParamSpec, OfxPluginSummary};
 pub use host_video_ext::{SynthFilterSpec, VideoExtDllHost, VideoExtDllSummary};
 pub use linker::{CompanionLibrary, discover_companions_from_path, link_and_init_all};
@@ -241,16 +252,23 @@ pub struct PluginDescriptor {
     pub exported_symbols: Vec<String>,
 }
 
-/// Inspects a compiled C++ binary plugin on any platform without executing it.
+/// Inspects a compiled C++ binary plugin (or macOS `.plugin`/`.vst3`/`.ofx.bundle` directory /
+/// mobile `.zip`/`.craftpkg` archive) on any platform without executing it.
 pub fn inspect_plugin_binary(bytes: &[u8], file_hint: Option<&str>) -> Result<PluginDescriptor> {
-    if bytes.len() > Limits::default().max_binary_bytes {
+    let max_bytes = Limits::default().max_binary_bytes;
+    if bytes.len() > max_bytes {
         return Err(PluginHostError::Limit(format!("binary size {} exceeds limit", bytes.len())));
     }
+    let pkg = bundle::prepare_plugin_input(bytes.to_vec(), Vec::new(), file_hint, max_bytes)?;
+    let eff_hint = Some(pkg.primary_name.as_str()).or(file_hint);
     let mut mem = mem::PagedMemory::new(64 << 20);
-    let (info, rsrc_blobs) = load_any_image(bytes, &mut mem)?;
-    let pipl = pipl::parse_pipl_from_blobs(&rsrc_blobs, bytes);
-    let hint_fmt = file_hint.and_then(PluginFormat::from_extension);
-    let plugin_format = pipl.format_hint.or(hint_fmt).unwrap_or_else(|| infer_format_from_exports_and_image(&info, bytes));
+    let (info, mut rsrc_blobs) = load_any_image(&pkg.primary_bytes, &mut mem)?;
+    for extra in &pkg.extra_rsrc_blobs {
+        rsrc_blobs.push(extra.as_slice());
+    }
+    let pipl = pipl::parse_pipl_from_blobs(&rsrc_blobs, &pkg.primary_bytes);
+    let hint_fmt = eff_hint.and_then(PluginFormat::from_extension).or_else(|| file_hint.and_then(PluginFormat::from_extension));
+    let plugin_format = pipl.format_hint.or(hint_fmt).unwrap_or_else(|| infer_format_from_exports_and_image(&info, &pkg.primary_bytes));
     let (ep_name, ep_addr) = resolve_plugin_entrypoint(&info, &pipl, plugin_format)?;
     Ok(PluginDescriptor {
         plugin_format,

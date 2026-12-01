@@ -77,12 +77,21 @@ impl Format8biHost {
         Self::from_bytes_with_companions(bytes, Vec::new(), file_hint, limits)
     }
 
-    pub fn from_bytes_with_companions(bytes: Vec<u8>, mut companions: Vec<CompanionLibrary>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
-        if bytes.len() > limits.max_binary_bytes {
-            return Err(PluginHostError::Limit(format!("binary size {} exceeds limit", bytes.len())));
-        }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_path(path: &std::path::Path, limits: Limits) -> Result<Self> {
+        let hint = path.to_string_lossy().into_owned();
+        Self::from_bytes_with_companions(Vec::new(), Vec::new(), Some(&hint), limits)
+    }
+
+    pub fn from_bytes_with_companions(bytes: Vec<u8>, companions: Vec<CompanionLibrary>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
+        let pkg = super::bundle::prepare_plugin_input(bytes, companions, file_hint, limits.max_binary_bytes)?;
+        let bytes = pkg.primary_bytes;
+        let mut companions = pkg.companions;
         let mut mem = PagedMemory::new(limits.max_memory_bytes);
-        let (info, rsrc_blobs) = load_any_image(&bytes, &mut mem)?;
+        let (info, mut rsrc_blobs) = load_any_image(&bytes, &mut mem)?;
+        for extra in &pkg.extra_rsrc_blobs {
+            rsrc_blobs.push(extra.as_slice());
+        }
         if companions.is_empty()
             && let Some(hint) = file_hint
         {

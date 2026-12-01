@@ -67,10 +67,20 @@ impl Frei0rHost {
         Self::from_bytes_with_companions(bytes, Vec::new(), file_hint, limits)
     }
 
-    pub fn from_bytes_with_companions(bytes: Vec<u8>, mut companions: Vec<CompanionLibrary>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
-        if bytes.len() > limits.max_binary_bytes {
-            return Err(PluginHostError::Limit(format!("binary size {} exceeds limit", bytes.len())));
-        }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_path(path: &std::path::Path, limits: Limits) -> Result<Self> {
+        let hint = path.to_string_lossy().into_owned();
+        Self::from_bytes_with_companions(Vec::new(), Vec::new(), Some(&hint), limits)
+    }
+
+    pub fn to_portable_bundle_bytes(&self, fallback_name: &str) -> Vec<u8> {
+        super::bundle::pack_portable_plugin_bundle(fallback_name, &self.binary, &self.companions, &[])
+    }
+
+    pub fn from_bytes_with_companions(bytes: Vec<u8>, companions: Vec<CompanionLibrary>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
+        let pkg = super::bundle::prepare_plugin_input(bytes, companions, file_hint, limits.max_binary_bytes)?;
+        let bytes = pkg.primary_bytes;
+        let mut companions = pkg.companions;
         let mut mem = PagedMemory::new(limits.max_memory_bytes);
         let (info, _) = load_any_image(&bytes, &mut mem)?;
         if companions.is_empty()
@@ -154,6 +164,13 @@ impl Frei0rHost {
 
     pub fn plugin_format(&self) -> PluginFormat {
         PluginFormat::Frei0r
+    }
+
+    /// Returns a shallow clone configured with per-call VM execution `limits`.
+    pub fn with_limits(&self, limits: Limits) -> Self {
+        let mut copy = self.clone();
+        copy.limits = limits;
+        copy
     }
 
     /// Renders a single-input Frei0r filter or generator at `time_secs`.

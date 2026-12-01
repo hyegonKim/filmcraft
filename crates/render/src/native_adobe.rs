@@ -200,6 +200,22 @@ pub struct NativeAdobePluginSummary {
     pub ae_params: Vec<AeParamSpec>,
 }
 
+/// Packs a plugin binary (or macOS `.plugin`/`.ofx.bundle` directory / multi-DLL Windows plugin)
+/// into a self-contained `.craftpkg` Stored ZIP whenever companion `.dll`/`.dylib`/`.so` modules,
+/// Apple `.rsrc` `PiPL` forks, or directory bundles are present; returns single standalone binaries
+/// unchanged so `.fcproj` projects saved on Windows open identically on **Mac, iPad, and Galaxy Tab**!
+pub fn pack_portable_native_plugin_if_needed(bytes: &[u8], file_hint: Option<&str>) -> Result<Vec<u8>, String> {
+    if crate::native_vm::is_zip_archive(bytes) {
+        return Ok(bytes.to_vec());
+    }
+    let pkg = crate::native_vm::prepare_plugin_input(bytes.to_vec(), Vec::new(), file_hint, Limits::default().max_binary_bytes).map_err(|e| e.to_string())?;
+    if bytes.is_empty() || !pkg.companions.is_empty() || !pkg.extra_rsrc_blobs.is_empty() {
+        Ok(crate::native_vm::pack_portable_plugin_bundle(&pkg.primary_name, &pkg.primary_bytes, &pkg.companions, &pkg.extra_rsrc_blobs))
+    } else {
+        Ok(pkg.primary_bytes)
+    }
+}
+
 /// Validates and inspects a compiled `.prm`, `.aex`, OpenFX `.ofx`, Frei0r, or VapourSynth R4 C/C++
 /// binary plug-in on any target platform.
 pub fn inspect_native_adobe_plugin(bytes: &[u8], file_hint: Option<&str>) -> Result<NativeAdobePluginSummary, String> {

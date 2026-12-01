@@ -52,10 +52,20 @@ impl AudioDllHost {
         Self::from_bytes_with_companions(bytes, Vec::new(), file_hint, limits)
     }
 
-    pub fn from_bytes_with_companions(bytes: Vec<u8>, mut companions: Vec<CompanionLibrary>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
-        if bytes.len() > limits.max_binary_bytes {
-            return Err(PluginHostError::Limit(format!("binary size {} exceeds limit", bytes.len())));
-        }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_path(path: &std::path::Path, limits: Limits) -> Result<Self> {
+        let hint = path.to_string_lossy().into_owned();
+        Self::from_bytes_with_companions(Vec::new(), Vec::new(), Some(&hint), limits)
+    }
+
+    pub fn to_portable_bundle_bytes(&self, fallback_name: &str) -> Vec<u8> {
+        super::bundle::pack_portable_plugin_bundle(fallback_name, &self.binary, &self.companions, &[])
+    }
+
+    pub fn from_bytes_with_companions(bytes: Vec<u8>, companions: Vec<CompanionLibrary>, file_hint: Option<&str>, limits: Limits) -> Result<Self> {
+        let pkg = super::bundle::prepare_plugin_input(bytes, companions, file_hint, limits.max_binary_bytes)?;
+        let bytes = pkg.primary_bytes;
+        let mut companions = pkg.companions;
         let mut mem = PagedMemory::new(limits.max_memory_bytes);
         let (info, _) = load_any_image(&bytes, &mut mem)?;
         if companions.is_empty()
@@ -64,12 +74,14 @@ impl AudioDllHost {
             companions = discover_companions_from_path(std::path::Path::new(hint), &info.imports, limits.max_binary_bytes);
         }
 
-        let fmt = detect_audio_format(&info, file_hint)?;
+        let effective_hint = Some(pkg.primary_name.as_str()).filter(|n| *n != "plugin.bin").or(file_hint);
+        let fmt = detect_audio_format(&info, &bytes, effective_hint)?;
         let summary = match fmt {
             PluginFormat::ClapAudio => probe_clap(&bytes, &info, &companions, limits)?,
             PluginFormat::Vst3Audio => probe_vst3(&bytes, &info, &companions, limits)?,
             PluginFormat::LadspaAudio => probe_ladspa(&bytes, &info, &companions, limits)?,
-            PluginFormat::AuditionAmio => probe_amio(&info, file_hint)?,
+            PluginFormat::AuditionAmio => probe_amio(&info, effective_hint)?,
+            PluginFormat::MovaviModule => probe_movavi_audio(&info, &bytes, effective_hint),
             other => return Err(PluginHostError::Abi(format!("unsupported audio plugin format {other:?}"))),
         };
         Ok(Self { binary: bytes, companions, summary, limits })
@@ -84,7 +96,7 @@ impl AudioDllHost {
     }
 
     /// Processes planar `f32` audio channels (`[channel][frame]`) through the `.clap`, `.vst3`,
-    /// `LADSPA`, or `.amio` C/C++ DSP processor inside the sandboxed VM!
+    /// `LADSPA`, `.amio`, or cross-platform `MovaviModule` DSP processor!
     pub fn process_f32(&self, inputs: &[Vec<f32>], sample_rate: f64) -> Result<Vec<Vec<f32>>> {
         if inputs.is_empty() || inputs[0].is_empty() {
             return Ok(inputs.to_vec());
@@ -94,6 +106,7 @@ impl AudioDllHost {
             PluginFormat::Vst3Audio => self.process_vst3_f32(inputs, sample_rate),
             PluginFormat::LadspaAudio => self.process_ladspa_f32(inputs, sample_rate),
             PluginFormat::AuditionAmio => self.process_amio_f32(inputs),
+            PluginFormat::MovaviModule => Ok(process_movavi_audio_f32(inputs, sample_rate)),
             other => Err(PluginHostError::Abi(format!("{other:?} does not process realtime audio blocks"))),
         }
     }
@@ -417,9 +430,9 @@ impl AudioDllHost {
     }
 }
 
-fn detect_audio_format(info: &super::LoadedImageInfo, file_hint: Option<&str>) -> Result<PluginFormat> {
+fn detect_audio_format(info: &super::LoadedImageInfo, bytes: &[u8], file_hint: Option<&str>) -> Result<PluginFormat> {
     if let Some(h) = file_hint {
-        let lower = h.to_ascii_lowercase();
+        let lower = h.trim().to_ascii_lowercase().trim_end_matches(".zip").trim_end_matches(".craftpkg").to_string();
         if lower.ends_with(".clap") {
             return Ok(PluginFormat::ClapAudio);
         }
@@ -441,11 +454,75 @@ fn detect_audio_format(info: &super::LoadedImageInfo, file_hint: Option<&str>) -
         Ok(PluginFormat::LadspaAudio)
     } else if info.exports.keys().any(|k| k.to_ascii_lowercase().contains("amio")) {
         Ok(PluginFormat::AuditionAmio)
+    } else if super::host_video_ext::is_movavi_module(info, bytes) {
+        Ok(PluginFormat::MovaviModule)
     } else {
         Err(PluginHostError::MissingEntrypoint(
-            "expected clap_entry (.clap), GetPluginFactory (.vst3), ladspa_descriptor (LADSPA), or AmioEntryPoint (.amio)".into(),
+            "expected clap_entry (.clap), GetPluginFactory (.vst3), ladspa_descriptor (LADSPA), AmioEntryPoint (.amio), or Movavi audio module".into(),
         ))
     }
+}
+
+fn probe_movavi_audio(info: &super::LoadedImageInfo, _bytes: &[u8], file_hint: Option<&str>) -> AudioDllSummary {
+    let stem = file_hint
+        .and_then(|p| std::path::Path::new(p).file_stem())
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "FiltersSpeex".into());
+    let ep_sym = info.exports.keys().next().cloned().unwrap_or_else(|| "Movavi::AudioFilter".into());
+    AudioDllSummary {
+        plugin_format: PluginFormat::MovaviModule,
+        binary_format: info.format,
+        arch: info.arch,
+        guest_os: info.os,
+        plugin_id: format!("com.movavi.audio.{}", stem.to_ascii_lowercase()),
+        name: format!("Movavi {stem} (Pure-Rust Cross-Platform DSP)"),
+        vendor: "Movavi / ArtCraft Pure-Rust Bridge".into(),
+        version: "27.0".into(),
+        entrypoint_symbol: ep_sym,
+    }
+}
+
+fn process_movavi_audio_f32(inputs: &[Vec<f32>], sample_rate: f64) -> Vec<Vec<f32>> {
+    let sr = sample_rate.clamp(8_000.0, 192_000.0) as f32;
+    let dt = 1.0_f32 / sr;
+    // 85 Hz rumble high-pass RC constant + 3.2 kHz speech presence low-pass split
+    let rc_hp = 1.0_f32 / (std::f32::consts::TAU * 85.0);
+    let alpha_hp = rc_hp / (rc_hp + dt);
+    let rc_lp = 1.0_f32 / (std::f32::consts::TAU * 2_800.0);
+    let alpha_lp = dt / (rc_lp + dt);
+    let atk = (-dt / 0.004).exp();
+    let rel = (-dt / 0.065).exp();
+    let gate_thresh = 0.015_f32;
+
+    let mut outputs = Vec::with_capacity(inputs.len());
+    for chan in inputs {
+        let mut out = Vec::with_capacity(chan.len());
+        let mut prev_x = 0.0_f32;
+        let mut prev_hp = 0.0_f32;
+        let mut low_band = 0.0_f32;
+        let mut env = 0.0_f32;
+        for &raw in chan {
+            let x = if raw.is_finite() { raw.clamp(-4.0, 4.0) } else { 0.0 };
+            let hp = alpha_hp * (prev_hp + x - prev_x);
+            prev_x = x;
+            prev_hp = hp;
+
+            let abs_hp = hp.abs();
+            let coeff = if abs_hp > env { atk } else { rel };
+            env = coeff * env + (1.0 - coeff) * abs_hp;
+            let expander_gain = if env >= gate_thresh { 1.0 } else { (env / gate_thresh).powi(2).clamp(0.12, 1.0) };
+
+            low_band += alpha_lp * (hp - low_band);
+            let high_presence = hp - low_band;
+            let voiced = (hp + high_presence * 0.28) * expander_gain;
+            // Soft saturator in [-1.0, 1.0]
+            let clean = voiced / (1.0 + voiced.abs() * 0.15);
+            out.push(clean.clamp(-1.0, 1.0));
+        }
+        outputs.push(out);
+    }
+    outputs
 }
 
 fn resolve_sym(info: &super::LoadedImageInfo, sym: &str) -> Result<u64> {

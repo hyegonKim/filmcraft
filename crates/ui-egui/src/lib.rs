@@ -73,6 +73,7 @@ pub mod scrub;
 mod shuttle;
 pub mod source_playback;
 pub mod state;
+pub mod tablet_host;
 pub mod theme;
 mod theme_favorites;
 pub mod updates_ui;
@@ -450,6 +451,10 @@ pub struct FilmcraftApp {
     pub workspaces: dock::WorkspacePrefs,
     /// Workspace names and the current one, as last handed to the native menu.
     menu_workspaces: (Vec<String>, String),
+    /// Multi-touch & Apple Pencil / Samsung S-Pen gesture recognizer (iPadOS & Galaxy Tab).
+    pub tablet_gestures: tablet_host::TabletGestureRecognizer,
+    /// Whether touch-sized (`44pt`/`48dp`) widget metrics are currently applied to `egui::Context`.
+    pub(crate) tablet_touch_applied: bool,
 }
 
 pub struct GpuState {

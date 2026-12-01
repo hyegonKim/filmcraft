@@ -115,7 +115,16 @@ impl PluginRegistry {
 fn system_plugin_roots() -> Vec<(PathBuf, &'static str)> {
     let mut v = Vec::new();
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        v.push((PathBuf::from(home).join(".local/share/filmcraft/plugins"), "User Native Plugins"));
+        let hp = PathBuf::from(home);
+        v.push((hp.join(".local/share/filmcraft/plugins"), "User Native Plugins"));
+        v.push((hp.join("Documents/Plugins"), "Tablet Documents Plugins"));
+        #[cfg(target_os = "macos")]
+        {
+            v.push((hp.join("Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore"), "User Adobe MediaCore"));
+            v.push((hp.join("Library/OFX/Plugins"), "User OpenFX"));
+            v.push((hp.join("Library/Audio/Plug-Ins/VST3"), "User VST3"));
+            v.push((hp.join("Library/Audio/Plug-Ins/CLAP"), "User CLAP"));
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -132,6 +141,7 @@ fn system_plugin_roots() -> Vec<(PathBuf, &'static str)> {
         v.push((PathBuf::from("/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore"), "Adobe MediaCore"));
         v.push((PathBuf::from("/Library/OFX/Plugins"), "System OpenFX"));
         v.push((PathBuf::from("/Library/Audio/Plug-Ins/VST3"), "System VST3"));
+        v.push((PathBuf::from("/Library/Audio/Plug-Ins/CLAP"), "System CLAP"));
         v.push((PathBuf::from("/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT"), "DaVinci LUT/DCTL"));
         v.push((PathBuf::from("/Library/Application Support/Blackmagic Design/DaVinci Resolve/Workflow Integration Plugins"), "Workflow Integration"));
     }
@@ -161,44 +171,63 @@ fn scan_dir(dir: &Path, vendor: &str, depth: usize, out: &mut Vec<DiscoveredPlug
         let file_name = entry.file_name().to_string_lossy().to_string();
         let lower = file_name.to_ascii_lowercase();
         if ft.is_dir() {
-            if lower.ends_with(".ofx.bundle") {
-                let stem = file_name.trim_end_matches(".ofx.bundle").trim_end_matches(".OFX.BUNDLE").to_string();
-                push_discovered(out, PluginKind::OpenFxVideo, &stem, &path, vendor);
-            } else if lower.ends_with(".vst3") {
-                let stem = file_name[..file_name.len().saturating_sub(5)].to_string();
-                push_discovered(out, PluginKind::AudioVst3, &stem, &path, vendor);
+            if let Some((kind, stem)) = classify_bundle_dir(&file_name, &lower) {
+                push_discovered(out, kind, &stem, &path, vendor);
             } else {
                 scan_dir(&path, vendor, depth + 1, out);
             }
         } else if ft.is_file() {
-            if lower.ends_with(".dctl") {
-                let stem = path.file_stem().map_or_else(|| file_name.clone(), |s| s.to_string_lossy().to_string());
-                let kind = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|s| parse_dctl(&s).ok())
-                    .map_or(PluginKind::DctlTransform, |p| if p.is_transition { PluginKind::DctlTransition } else { PluginKind::DctlTransform });
-                push_discovered(out, kind, &stem, &path, vendor);
-            } else if lower.ends_with(".vst3") {
-                let stem = path.file_stem().map_or_else(|| file_name.clone(), |s| s.to_string_lossy().to_string());
-                push_discovered(out, PluginKind::AudioVst3, &stem, &path, vendor);
-            } else if lower.ends_with(".ograf") || lower.ends_with(".ograf.json") {
-                let stem = file_name.trim_end_matches(".ograf.json").trim_end_matches(".ograf").to_string();
-                push_discovered(out, PluginKind::OgrafTitle, &stem, &path, vendor);
-            } else if lower.ends_with(".drfx") || lower.ends_with(".setting") {
-                let stem = path.file_stem().map_or_else(|| file_name.clone(), |s| s.to_string_lossy().to_string());
-                push_discovered(out, PluginKind::MacroBundle, &stem, &path, vendor);
-            } else if lower.ends_with(".prm") {
-                let stem = path.file_stem().map_or_else(|| file_name.clone(), |s| s.to_string_lossy().to_string());
-                push_discovered(out, PluginKind::NativePremierePrm, &stem, &path, vendor);
-            } else if lower.ends_with(".aex") {
-                let stem = path.file_stem().map_or_else(|| file_name.clone(), |s| s.to_string_lossy().to_string());
-                push_discovered(out, PluginKind::NativeAfterEffectsAex, &stem, &path, vendor);
-            } else if lower == "manifest.xml"
-                && let Some(parent_name) = path.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string())
-            {
-                push_discovered(out, PluginKind::WorkflowScript, &parent_name, &path, vendor);
-            }
+            scan_file_entry(&path, &file_name, &lower, vendor, out);
         }
+    }
+}
+
+fn classify_bundle_dir(file_name: &str, lower: &str) -> Option<(PluginKind, String)> {
+    if lower.ends_with(".ofx.bundle") {
+        Some((PluginKind::OpenFxVideo, file_name[..file_name.len().saturating_sub(11)].to_string()))
+    } else if lower.ends_with(".vst3") || lower.ends_with(".clap") {
+        Some((PluginKind::AudioVst3, file_name[..file_name.len().saturating_sub(5)].to_string()))
+    } else if lower.ends_with(".prm") {
+        Some((PluginKind::NativePremierePrm, file_name[..file_name.len().saturating_sub(4)].to_string()))
+    } else if lower.ends_with(".aex") {
+        Some((PluginKind::NativeAfterEffectsAex, file_name[..file_name.len().saturating_sub(4)].to_string()))
+    } else if lower.ends_with(".plugin") || lower.ends_with(".bundle") {
+        Some((PluginKind::NativeAfterEffectsAex, file_name[..file_name.len().saturating_sub(7)].to_string()))
+    } else {
+        None
+    }
+}
+
+fn scan_file_entry(path: &Path, file_name: &str, lower: &str, vendor: &str, out: &mut Vec<DiscoveredPlugin>) {
+    let stem_of = || path.file_stem().map_or_else(|| file_name.to_string(), |s| s.to_string_lossy().to_string());
+    if lower.ends_with(".dctl") {
+        let kind = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| parse_dctl(&s).ok())
+            .map_or(PluginKind::DctlTransform, |p| if p.is_transition { PluginKind::DctlTransition } else { PluginKind::DctlTransform });
+        push_discovered(out, kind, &stem_of(), path, vendor);
+    } else if lower.ends_with(".vst3") || lower.ends_with(".clap") || lower.ends_with(".vst3.zip") || lower.ends_with(".clap.zip") {
+        push_discovered(out, PluginKind::AudioVst3, &stem_of(), path, vendor);
+    } else if lower.ends_with(".ograf") || lower.ends_with(".ograf.json") {
+        let stem = file_name.trim_end_matches(".ograf.json").trim_end_matches(".ograf").to_string();
+        push_discovered(out, PluginKind::OgrafTitle, &stem, path, vendor);
+    } else if lower.ends_with(".drfx") || lower.ends_with(".setting") {
+        push_discovered(out, PluginKind::MacroBundle, &stem_of(), path, vendor);
+    } else if lower.ends_with(".prm") || lower.ends_with(".prm.zip") {
+        push_discovered(out, PluginKind::NativePremierePrm, &stem_of(), path, vendor);
+    } else if lower.ends_with(".aex")
+        || lower.ends_with(".aex.zip")
+        || lower.ends_with(".plugin.zip")
+        || lower.ends_with(".craftpkg")
+        || lower.ends_with(".ofx")
+        || lower.ends_with(".ofx.zip")
+    {
+        let kind = if lower.contains(".ofx") { PluginKind::OpenFxVideo } else { PluginKind::NativeAfterEffectsAex };
+        push_discovered(out, kind, &stem_of(), path, vendor);
+    } else if lower == "manifest.xml"
+        && let Some(parent_name) = path.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string())
+    {
+        push_discovered(out, PluginKind::WorkflowScript, &parent_name, path, vendor);
     }
 }
 
@@ -501,21 +530,29 @@ fn import_dctl(s: &mut Session, p: &Value) -> Result<Value> {
 fn import_native_binary(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "plugins.importNativeBinary";
     const MAX_NATIVE_BYTES: usize = 64 << 20;
-    const AUTO_EMBED_CAP: usize = 4 << 20;
+    const AUTO_EMBED_CAP: usize = 32 << 20;
     if !s.prefs.plugins.enable_openfx {
         return Err(EngineError::Disabled(CMD.into(), "Video plugins are disabled in Preferences ▸ Plugins".into()));
     }
     let path_opt = str_p(p, "path").map(str::to_string);
     let name_arg = str_p(p, "name").map(str::to_string);
-    let bytes = match (str_p(p, "data"), path_opt.as_deref()) {
+    let raw_bytes = match (str_p(p, "data"), path_opt.as_deref()) {
         (Some(b64), _) => decode_base64(b64).map_err(|e| bad(CMD, format!("invalid base64 `data`: {e}")))?,
-        (None, Some(path)) => s.services.read_file(path).map_err(|e| bad(CMD, format!("could not read `{path}`: {e}")))?,
+        (None, Some(path)) => match s.services.read_file(path) {
+            Ok(b) => b,
+            Err(_) if Path::new(path).is_dir() => Vec::new(),
+            Err(e) => return Err(bad(CMD, format!("could not read `{path}`: {e}"))),
+        },
         (None, None) => return Err(bad(CMD, "supply `path` or base64 `data`")),
     };
-    if bytes.len() > MAX_NATIVE_BYTES {
+    if raw_bytes.len() > MAX_NATIVE_BYTES {
         return Err(bad(CMD, format!("native binary exceeds {MAX_NATIVE_BYTES} bytes")));
     }
     let hint = path_opt.as_deref().or(name_arg.as_deref());
+    let bytes = filmcraft_render::pack_portable_native_plugin_if_needed(&raw_bytes, hint).map_err(|e| bad(CMD, e))?;
+    if bytes.len() > MAX_NATIVE_BYTES {
+        return Err(bad(CMD, format!("portable plugin bundle exceeds {MAX_NATIVE_BYTES} bytes")));
+    }
     let summary = filmcraft_render::inspect_native_adobe_plugin(&bytes, hint).map_err(|e| bad(CMD, e))?;
     let name = name_arg.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| summary.name.clone());
     let embed = bool_p(p, "embed").unwrap_or(path_opt.is_none() || bytes.len() <= AUTO_EMBED_CAP);
